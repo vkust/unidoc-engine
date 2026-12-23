@@ -10,10 +10,11 @@ are committed so Rust tests never need Pillow:
 
 from __future__ import annotations
 
+import json
 import random
 from pathlib import Path
 
-from PIL import Image, features
+from PIL import Image, ImageDraw, ImageFont, features
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "tests" / "fixtures" / "images"
@@ -30,6 +31,42 @@ def two_halves(width: int, height: int) -> Image.Image:
 
 def solid(width: int, height: int, color: tuple[int, int, int]) -> Image.Image:
     return Image.new("RGB", (width, height), color)
+
+
+def _style_font(bold: bool, italic: bool, size: int = 32) -> ImageFont.FreeTypeFont:
+    """Arial 32px from Windows Fonts, with DejaVuSans fallback."""
+    arial = "arialbd.ttf" if bold else "ariali.ttf" if italic else "arial.ttf"
+    dejavu = (
+        "DejaVuSans-Bold.ttf" if bold else "DejaVuSans-Oblique.ttf" if italic else "DejaVuSans.ttf"
+    )
+    candidates = [
+        Path(r"C:\Windows\Fonts") / arial,
+        Path("/usr/share/fonts/truetype/dejavu") / dejavu,
+        Path("/usr/share/fonts/dejavu") / dejavu,
+    ]
+    for path in candidates:
+        if path.exists():
+            return ImageFont.truetype(str(path), size)
+    raise FileNotFoundError(f"no suitable font found among {candidates}")
+
+
+def make_styles_fixture() -> tuple[Image.Image, dict[str, object]]:
+    """480x220 white image with regular/bold/italic/blue 32px Arial lines."""
+    img = Image.new("RGB", (480, 220), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    entries = [
+        ("regular", "Regular text", False, False, (0, 0, 0), (10, 10)),
+        ("bold", "Bold text", True, False, (0, 0, 0), (10, 60)),
+        ("italic", "Italic text", False, True, (0, 0, 0), (10, 110)),
+        ("blue", "Blue text", False, False, (29, 111, 182), (10, 160)),
+    ]
+    meta: dict[str, object] = {}
+    for key, text, bold, italic, color, xy in entries:
+        font = _style_font(bold, italic)
+        draw.text(xy, text, font=font, fill=color)
+        meta[key] = [int(v) for v in draw.textbbox(xy, text, font=font)]
+    meta["blue_color"] = "#1D6FB6"
+    return img, meta
 
 
 def main() -> None:
@@ -88,6 +125,13 @@ def main() -> None:
 
     # BMP 30x20.
     save("sample.bmp", two_halves(30, 20), format="BMP")
+
+    # Style estimation fixture: four 32px Arial lines + text bboxes.
+    styles_img, styles_meta = make_styles_fixture()
+    save("styles.png", styles_img, format="PNG")
+    styles_json = OUT / "styles.json"
+    styles_json.write_text(json.dumps(styles_meta, indent=2) + "\n", encoding="utf-8")
+    written.append(f"styles.json ({styles_json.stat().st_size} bytes)")
 
     # Ten deterministic pseudo-random bytes: not a valid image of any format.
     rng = random.Random(0x554E4944)  # "UNID"

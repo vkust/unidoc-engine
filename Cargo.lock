@@ -1551,6 +1551,7 @@ name = "unidoc-layout"
 version = "0.1.0"
 dependencies = [
  "image",
+ "serde_json",
  "unidoc-model",
  "unidoc-pdf",
 ]
