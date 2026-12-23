@@ -1,0 +1,15 @@
+[package]
+name = "unidoc-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "UniDoc document pipeline: per-page digital/OCR routing over PDF and image inputs"
+
+[dependencies]
+unidoc-model = { path = "../unidoc-model" }
+unidoc-pdf = { path = "../unidoc-pdf" }
+unidoc-layout = { path = "../unidoc-layout" }
+unidoc-ocr = { path = "../unidoc-ocr" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"
+thiserror = "2"
