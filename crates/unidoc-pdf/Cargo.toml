@@ -1,0 +1,18 @@
+[package]
+name = "unidoc-pdf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "UniDoc PDFium layer: metadata, page sizes, characters and page rasterization"
+
+[dependencies]
+unidoc-model = { path = "../unidoc-model" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+lopdf = "0.48"
+# Pinned to 0.9.4: its `pdfium_latest` binding target is chromium/7881,
+# which is the API floor of the PDFium build pinned by pdfium-bundled
+# 0.2.0 (+pdfium-8066). pdfium-render 0.9.8's `pdfium_latest` targets
+# chromium/8179 and fails to bind the 8066 library on FPDFFont_GetFontName.
+pdfium-bundled = { version = "0.2", features = ["bundled"] }
+pdfium-render = "=0.9.4"
+thiserror = "2"
