@@ -12,6 +12,7 @@ pub mod blocks;
 pub mod columns;
 pub mod lines;
 pub mod ocr_layout;
+pub mod ocr_tables;
 pub mod tables;
 
 /// True when `(x, y)` lies inside `bbox` grown by `pad` on every side.
