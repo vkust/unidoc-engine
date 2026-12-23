@@ -119,11 +119,28 @@ fn ignores_generated_controls_and_whitespace_only_chars() {
 fn infers_spaces_from_gaps_when_row_has_no_space_markers() {
     let chars = vec![
         ch("A", 10.0, 20.0, 10.0, "Helvetica"),
-        ch("B", 20.0, 20.0, 10.0, "Helvetica"), // gap 5pt > 0.16*10
+        ch("B", 20.0, 20.0, 10.0, "Helvetica"), // gap 5pt > 0.35*10
     ];
     let lines = lines_from_chars(&chars);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].text, "A B");
+}
+
+#[test]
+fn tight_glyph_boxes_do_not_insert_spaces_inside_decimal_tokens() {
+    // PDFium tight_bounds() geometry for "1.7M" at 9pt: the "1" ink box ends
+    // far before the "." ink box starts (~0.27em) without a space character.
+    let mut one = ch("1", 358.477, 305.529, 9.0, "Helvetica");
+    one.bbox = [358.477, 305.529, 360.853, 312.0];
+    let mut dot = ch(".", 363.319, 311.100, 9.0, "Helvetica");
+    dot.bbox = [363.319, 311.100, 364.219, 312.0];
+    let mut seven = ch("7", 365.425, 305.637, 9.0, "Helvetica");
+    seven.bbox = [365.425, 305.637, 369.601, 312.0];
+    let mut m = ch("M", 370.672, 305.556, 9.0, "Helvetica");
+    m.bbox = [370.672, 305.556, 376.819, 312.0];
+    let lines = lines_from_chars(&[one, dot, seven, m]);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "1.7M");
 }
 
 #[test]

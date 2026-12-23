@@ -252,7 +252,12 @@ fn marker_in_row(marker: &SpaceMarker, top: f64, bottom: f64) -> bool {
 
 fn gap_implies_space(prev: &Glyph, next: &Glyph) -> bool {
     let gap = next.bbox[0] - prev.bbox[2];
-    let threshold = (0.8_f64).max(0.16 * prev.font_size.max(next.font_size));
+    // `PdfChar` boxes are PDFium tight ink bounds (pdfminer uses advance
+    // widths), so narrow glyphs such as "1" and "." leave gaps of ~0.27em even
+    // inside a single token ("1.7M"). A real word gap with tight boxes is
+    // wider (~0.35em+), while the fallback still catches the 0.5em synthetic
+    // gap used by the line tests.
+    let threshold = (0.8_f64).max(0.35 * prev.font_size.max(next.font_size));
     gap > threshold
 }
 

@@ -142,8 +142,30 @@ fn extracts_both_tables_from_fixture() {
     let t1 = tables[1].table.as_ref().unwrap();
     assert_eq!(t1.rows.len(), 4);
     assert_eq!(t1.rows[0], vec!["Region", "Open deals", "Value"]);
+    assert_eq!(t1.rows[1], vec!["EMEA", "14", "2.8M"]);
+    assert_eq!(t1.rows[2], vec!["APAC", "9", "1.7M"]);
+    assert_eq!(t1.rows[3], vec!["Americas", "17", "3.4M"]);
+    assert_eq!(t1.cells[2][2].as_ref().unwrap().text, "1.7M");
     assert_eq!(t0.border_color, "#64748B");
     assert_eq!(t0.border_width, 0.5);
+}
+
+#[test]
+fn sample_pdf_table_cells_keep_decimal_values_intact() {
+    let pdf = PdfDoc::open(&fixture("quarterly-review.pdf")).unwrap();
+    let (width, height) = pdf.page_size(1).unwrap();
+    let tables = extract_vector_tables(
+        &pdf.graphics(1).unwrap(),
+        &pdf.chars(1).unwrap(),
+        width,
+        height,
+    );
+    assert_eq!(tables.len(), 1);
+    let table = tables[0].table.as_ref().unwrap();
+    assert_eq!(table.rows[0], vec!["Scenario", "Units", "Revenue"]);
+    assert_eq!(table.rows[1], vec!["Base", "58 000", "4.1M"]);
+    assert_eq!(table.rows[2], vec!["Upside", "64 500", "4.6M"]);
+    assert_eq!(table.cells[1][2].as_ref().unwrap().text, "4.1M");
 }
 
 #[test]
