@@ -114,3 +114,53 @@ fn ocr_reading_order_handles_two_columns() {
     assert_eq!(blocks[0].text, "Left column sentence.");
     assert_eq!(blocks[1].text, "Right column sentence.");
 }
+
+fn fill_rect(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            img.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        }
+    }
+}
+
+#[test]
+fn page_baseline_raises_bold_threshold_on_dense_pages() {
+    // A 3x34 bar has area 102 and erosion 1x32 -> e1 ~= 0.314: bold under the
+    // fixed 0.27 fallback, not bold when the page baseline caps bold_thr at
+    // 0.35. Three 10x34 bars have e1 = 8x32/340 ~= 0.753 and keep the page
+    // baseline high.
+    let mut img = RgbImage::from_pixel(400, 400, image::Rgb([255, 255, 255]));
+    fill_rect(&mut img, 20, 20, 23, 54);
+    for top in [100u32, 180, 260] {
+        fill_rect(&mut img, 20, top, 30, top + 34);
+    }
+    let map = RectMap {
+        sx: 1.0,
+        sy: 1.0,
+        ox: 0.0,
+        oy: 0.0,
+    };
+    let borderline = [20.0, 20.0, 23.0, 54.0];
+    assert!(estimate_line_style(&img, borderline, &map).bold);
+    let ctx = OcrLayoutContext {
+        image: &img,
+        page_width: 400.0,
+        page_height: 400.0,
+        map,
+    };
+    let lines = vec![
+        ocr_line("Borderline line", borderline),
+        ocr_line("Dense one", [20.0, 100.0, 30.0, 134.0]),
+        ocr_line("Dense two", [20.0, 180.0, 30.0, 214.0]),
+        ocr_line("Dense three", [20.0, 260.0, 30.0, 294.0]),
+    ];
+    let blocks = ocr_blocks(&lines, &ctx);
+    assert_eq!(blocks.len(), 4);
+    let borderline_block = blocks.iter().find(|b| b.text == "Borderline line").unwrap();
+    assert!(!borderline_block.bold);
+    assert!(blocks
+        .iter()
+        .filter(|b| b.text != "Borderline line")
+        .all(|b| b.bold));
+    assert!(blocks.iter().all(|b| !b.ocr_line));
+}

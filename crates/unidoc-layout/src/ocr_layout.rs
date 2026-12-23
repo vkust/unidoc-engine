@@ -27,8 +27,8 @@ const COLOR_INK_LUMA: f64 = 235.0;
 const COLOR_CHROMA: f64 = 60.0;
 /// Ink pixels needed before the crop is treated as containing glyphs.
 const MIN_INK_AREA: usize = 20;
-/// 3×3 erosion ratio above which strokes are bold. Matches the default
-/// `bold_thr` of `ocr_layout.py` when no document baseline is available.
+/// Default 3×3 erosion ratio above which strokes are bold when no page
+/// baseline is available (direct [`estimate_line_style`] calls).
 const BOLD_THRESHOLD: f64 = 0.27;
 /// Minimum ink area for a reliable erosion ratio.
 const BOLD_MIN_AREA: usize = 100;
@@ -124,14 +124,22 @@ fn pixel_luma(pixel: &image::Rgb<u8>) -> f64 {
     0.299 * f64::from(pixel[0]) + 0.587 * f64::from(pixel[1]) + 0.114 * f64::from(pixel[2])
 }
 
-fn is_ink(pixel: &image::Rgb<u8>) -> bool {
-    let luma = pixel_luma(pixel);
-    if luma < INK_LUMA {
+/// Mask predicate for erosion/shear: the luma threshold of
+/// `ocr_layout.py::_style_stats`, so light coloured anti-aliased edges do not
+/// dilute bold measurement.
+fn is_dark_ink(pixel: &image::Rgb<u8>) -> bool {
+    pixel_luma(pixel) < INK_LUMA
+}
+
+/// Ink predicate for colour extraction: dark pixels plus saturated brighter
+/// colour (for example yellow text).
+fn is_colored_ink(pixel: &image::Rgb<u8>) -> bool {
+    if is_dark_ink(pixel) {
         return true;
     }
     let max = pixel[0].max(pixel[1]).max(pixel[2]);
     let min = pixel[0].min(pixel[1]).min(pixel[2]);
-    f64::from(max - min) > COLOR_CHROMA && luma < COLOR_INK_LUMA
+    f64::from(max - min) > COLOR_CHROMA && pixel_luma(pixel) < COLOR_INK_LUMA
 }
 
 /// Clamped crop of `pixel_bbox` padded by [`CROP_PAD`] (as in `_style_stats`).
@@ -219,48 +227,153 @@ fn best_shear(mask: &[bool], width: usize, height: usize) -> f64 {
     best
 }
 
+/// Ink mask and erosion measurement of one OCR line crop.
+struct CropStats {
+    width: usize,
+    height: usize,
+    mask: Vec<bool>,
+    ink_area: usize,
+    /// 3×3 erosion ratio (`e1`); only measured for area >= [`BOLD_MIN_AREA`].
+    e1: Option<f64>,
+}
+
+/// Binarise the padded crop and measure its erosion ratio (port of the
+/// `mask`/`area`/`eroded`/`e1` part of `_style_stats`).
+fn measure_crop(image: &RgbImage, pixel_bbox: BBox) -> Option<CropStats> {
+    let (x0, y0, x1, y1) = crop_bounds(image, pixel_bbox)?;
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    let mut mask = vec![false; width * height];
+    let mut ink_area = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
+            if is_dark_ink(pixel) {
+                mask[y * width + x] = true;
+                ink_area += 1;
+            }
+        }
+    }
+    let e1 = if ink_area >= BOLD_MIN_AREA {
+        Some(erosion_count(&mask, width, height) as f64 / ink_area as f64)
+    } else {
+        None
+    };
+    Some(CropStats {
+        width,
+        height,
+        mask,
+        ink_area,
+        e1,
+    })
+}
+
+/// Port of the `e1_values`/`baseline_e1`/`bold_thr` block in
+/// `ocr_layout.py` (lines 657–663): the lower quartile of per-line erosion
+/// ratios (`area >= 100`) raises the bold threshold from 0.27 up to 0.35 on
+/// pages with dense or heavy-ink glyphs. Fewer than four measurements fall
+/// back to their minimum, or to 0.22 when the page has none.
+fn page_bold_threshold(e1_values: &mut [f64]) -> f64 {
+    e1_values.sort_by(|a, b| a.total_cmp(b));
+    let baseline = if e1_values.len() >= 4 {
+        e1_values[e1_values.len() / 4]
+    } else if let Some(&min) = e1_values.first() {
+        min
+    } else {
+        0.22
+    };
+    (baseline * 1.35)
+        .max(baseline + 0.07)
+        .clamp(BOLD_THRESHOLD, 0.35)
+}
+
 fn median_u8(values: &mut [u8]) -> u8 {
     values.sort_unstable();
     values[values.len() / 2]
 }
 
 /// Median RGB of the darkest ink pixels: anti-aliased edges fade towards the
-/// background, while glyph cores keep the original fill colour.
-fn core_ink_color(
-    image: &RgbImage,
-    origin: (u32, u32),
-    width: usize,
-    mask: &[bool],
-    min_luma: f64,
-) -> String {
+/// background, while glyph cores keep the original fill colour. Returns
+/// `None` when the crop has no ink at all.
+fn estimate_ink_color(image: &RgbImage, pixel_bbox: BBox) -> Option<String> {
+    let (x0, y0, x1, y1) = crop_bounds(image, pixel_bbox)?;
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    let mut pixels: Vec<(f64, [u8; 3])> = Vec::new();
+    let mut min_luma = f64::INFINITY;
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
+            if !is_colored_ink(pixel) {
+                continue;
+            }
+            let luma = pixel_luma(pixel);
+            if luma < min_luma {
+                min_luma = luma;
+            }
+            pixels.push((luma, [pixel[0], pixel[1], pixel[2]]));
+        }
+    }
+    if pixels.is_empty() {
+        return None;
+    }
     let mut reds: Vec<u8> = Vec::new();
     let mut greens: Vec<u8> = Vec::new();
     let mut blues: Vec<u8> = Vec::new();
-    for (index, &on) in mask.iter().enumerate() {
-        if !on {
-            continue;
-        }
-        let x = origin.0 + (index % width) as u32;
-        let y = origin.1 + (index / width) as u32;
-        let pixel = image.get_pixel(x, y);
-        if pixel_luma(pixel) <= min_luma + 12.0 {
-            reds.push(pixel[0]);
-            greens.push(pixel[1]);
-            blues.push(pixel[2]);
+    for (luma, rgb) in pixels {
+        if luma <= min_luma + 12.0 {
+            reds.push(rgb[0]);
+            greens.push(rgb[1]);
+            blues.push(rgb[2]);
         }
     }
     if reds.is_empty() {
-        return "#000000".to_string();
+        return None;
     }
     let r = i32::from(median_u8(&mut reds));
     let g = i32::from(median_u8(&mut greens));
     let b = i32::from(median_u8(&mut blues));
     let spread = r.max(g).max(b) - r.min(g).min(b);
-    if spread <= GRAY_CHROMA {
+    Some(if spread <= GRAY_CHROMA {
         "#000000".to_string()
     } else {
         format!("#{r:02X}{g:02X}{b:02X}")
+    })
+}
+
+/// Combine crop measurements into the public style, applying `bold_threshold`.
+fn build_line_style(
+    image: &RgbImage,
+    pixel_bbox: BBox,
+    map: &RectMap,
+    stats: Option<CropStats>,
+    bold_threshold: f64,
+) -> LineStyle {
+    let mut style = LineStyle {
+        bold: false,
+        italic: false,
+        color: "#000000".to_string(),
+        font_size: estimate_font_size(pixel_bbox, map),
+    };
+    let Some(stats) = stats else {
+        return style;
+    };
+    if let Some(color) = estimate_ink_color(image, pixel_bbox) {
+        style.color = color;
     }
+    if stats.ink_area < MIN_INK_AREA {
+        return style;
+    }
+    if let Some(e1) = stats.e1 {
+        style.bold = e1 >= bold_threshold;
+    }
+    if stats.ink_area >= ITALIC_MIN_AREA
+        && stats.width >= ITALIC_MIN_WIDTH
+        && stats.height >= ITALIC_MIN_HEIGHT
+    {
+        style.italic = best_shear(&stats.mask, stats.width, stats.height).abs() >= ITALIC_THRESHOLD;
+    }
+    style
 }
 
 /// Estimate bold/italic/colour/font size of one OCR line from its image crop.
@@ -268,67 +381,39 @@ fn core_ink_color(
 /// `pixel_bbox` is in pixels of the OCR input image; `font_size` converts the
 /// box height into page points with `map.sy / 0.9` and is rounded to 0.1 pt.
 /// Blank or degenerate crops yield `bold=false`, `italic=false`,
-/// `color="#000000"` and a font size from the bbox height.
+/// `color="#000000"` and a font size from the bbox height. Bold uses the
+/// fixed 0.27 fallback threshold; [`ocr_blocks`] derives an adaptive
+/// page-level threshold via [`page_bold_threshold`].
 pub fn estimate_line_style(image: &RgbImage, pixel_bbox: BBox, map: &RectMap) -> LineStyle {
-    let mut style = LineStyle {
-        bold: false,
-        italic: false,
-        color: "#000000".to_string(),
-        font_size: estimate_font_size(pixel_bbox, map),
-    };
-    let Some((x0, y0, x1, y1)) = crop_bounds(image, pixel_bbox) else {
-        return style;
-    };
-    let width = (x1 - x0) as usize;
-    let height = (y1 - y0) as usize;
-    let mut mask = vec![false; width * height];
-    let mut ink_area = 0usize;
-    let mut min_luma = f64::INFINITY;
-    for y in 0..height {
-        for x in 0..width {
-            let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
-            if is_ink(pixel) {
-                mask[y * width + x] = true;
-                ink_area += 1;
-                let luma = pixel_luma(pixel);
-                if luma < min_luma {
-                    min_luma = luma;
-                }
-            }
-        }
-    }
-    if ink_area == 0 {
-        return style;
-    }
-    style.color = core_ink_color(image, (x0, y0), width, &mask, min_luma);
-    if ink_area < MIN_INK_AREA {
-        return style;
-    }
-    if ink_area >= BOLD_MIN_AREA {
-        let eroded = erosion_count(&mask, width, height);
-        let e1 = eroded as f64 / ink_area as f64;
-        style.bold = e1 >= BOLD_THRESHOLD;
-    }
-    if ink_area >= ITALIC_MIN_AREA && width >= ITALIC_MIN_WIDTH && height >= ITALIC_MIN_HEIGHT {
-        style.italic = best_shear(&mask, width, height).abs() >= ITALIC_THRESHOLD;
-    }
-    style
+    let stats = measure_crop(image, pixel_bbox);
+    build_line_style(image, pixel_bbox, map, stats, BOLD_THRESHOLD)
 }
 
 /// Build styled logical blocks in reading order from OCR text lines.
 ///
-/// Each line is styled from its pixel crop, mapped into page points and
-/// wrapped into a single-run [`TextLine`]. Lines are then grouped by
-/// [`classify_lines`] (heading sizes, paragraph merging, list markers) and
-/// reordered by [`reading_order`]. All returned blocks are logical, with
-/// `ocr_line = false`.
+/// Each line is measured and styled from its pixel crop (bold threshold
+/// adapted to the page's erosion-ratio baseline, as in `ocr_layout.py`),
+/// mapped into page points and wrapped into a single-run [`TextLine`]. Lines
+/// are then grouped by [`classify_lines`] (heading sizes, paragraph merging,
+/// list markers) and reordered by [`reading_order`]. All returned blocks are
+/// logical, with `ocr_line = false`.
 pub fn ocr_blocks(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<Block> {
-    let mut text_lines: Vec<TextLine> = Vec::with_capacity(lines.len());
+    let mut prepared: Vec<(&OcrLineInput, Option<CropStats>)> = Vec::with_capacity(lines.len());
+    let mut e1_values: Vec<f64> = Vec::new();
     for line in lines {
         if line.text.trim().is_empty() {
             continue;
         }
-        let style = estimate_line_style(ctx.image, line.bbox, &ctx.map);
+        let stats = measure_crop(ctx.image, line.bbox);
+        if let Some(e1) = stats.as_ref().and_then(|value| value.e1) {
+            e1_values.push(e1);
+        }
+        prepared.push((line, stats));
+    }
+    let bold_threshold = page_bold_threshold(&mut e1_values);
+    let mut text_lines: Vec<TextLine> = Vec::with_capacity(prepared.len());
+    for (line, stats) in prepared {
+        let style = build_line_style(ctx.image, line.bbox, &ctx.map, stats, bold_threshold);
         let page_bbox = ctx.map.map_bbox(line.bbox);
         let run = TextRun {
             text: line.text.clone(),
@@ -391,6 +476,26 @@ mod tests {
         assert!(!style.italic);
         assert_eq!(style.color, "#000000");
         assert_eq!(style.font_size, 10.0);
+    }
+
+    #[test]
+    fn page_bold_threshold_matches_upstream_baseline_rules() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(page_bold_threshold(&mut []), 0.297));
+        assert!(close(page_bold_threshold(&mut [0.20]), 0.27));
+        assert!(close(page_bold_threshold(&mut [0.24]), 0.324));
+        assert!(close(
+            page_bold_threshold(&mut [0.40, 0.10, 0.20, 0.30]),
+            0.27
+        ));
+        assert!(close(
+            page_bold_threshold(&mut [0.23, 0.21, 0.22, 0.20]),
+            0.2835
+        ));
+        assert!(close(
+            page_bold_threshold(&mut [0.60, 0.30, 0.32, 0.50]),
+            0.35
+        ));
     }
 
     #[test]
