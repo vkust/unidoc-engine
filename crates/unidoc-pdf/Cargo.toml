@@ -3,7 +3,7 @@ name = "unidoc-pdf"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "UniDoc PDFium layer: metadata, page sizes, characters and page rasterization"
+description = "UniDoc PDFium layer: metadata, page sizes, characters, vector graphics, images and rasterization"
 
 [dependencies]
 unidoc-model = { path = "../unidoc-model" }

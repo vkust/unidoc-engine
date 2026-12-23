@@ -1,0 +1,399 @@
+//! Vector graphics extraction from a PDFium page.
+//!
+//! PDFium reports path segments in the path's local coordinate space (before
+//! the page object's transformation matrix) with a bottom-left origin. This
+//! module applies the matrix, flips to the top-left origin used by
+//! `unidoc-model`, and explodes each path sub-path into per-segment
+//! primitives so downstream layout analysis can work with line and rectangle
+//! geometry.
+
+use pdfium_render::prelude::{
+    PdfColor, PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPathFillMode,
+    PdfPathSegmentType, PdfPathSegments,
+};
+use unidoc_model::BBox;
+
+use crate::PdfError;
+
+/// Shape of a single vector primitive extracted from a PDF page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicKind {
+    /// A straight line segment.
+    Line,
+    /// A closed axis-aligned rectangle.
+    Rect,
+    /// A curved (cubic Bézier) segment.
+    Curve,
+}
+
+/// A vector primitive in page coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphicPrimitive {
+    /// Shape of the primitive.
+    pub kind: GraphicKind,
+    /// Bounding box `[x0, top, x1, bottom]` in PDF points, top-left origin.
+    pub bbox: BBox,
+    /// Stroke colour as `#RRGGBB`, or empty when the primitive is not stroked.
+    pub stroke_color: String,
+    /// Fill colour as `#RRGGBB`, or empty when the primitive is not filled.
+    pub fill_color: String,
+    /// Stroke width in PDF points; `0.0` when the primitive is not stroked.
+    pub stroke_width: f64,
+}
+
+const EPSILON: f64 = 0.01;
+
+struct Style {
+    stroke_color: String,
+    fill_color: String,
+    stroke_width: f64,
+}
+
+enum SubSegment {
+    Line {
+        from: [f64; 2],
+        to: [f64; 2],
+    },
+    Curve {
+        from: [f64; 2],
+        points: Vec<[f64; 2]>,
+    },
+}
+
+struct SubPath {
+    start: [f64; 2],
+    cursor: [f64; 2],
+    segments: Vec<SubSegment>,
+    pending_curve: Vec<[f64; 2]>,
+    closed: bool,
+}
+
+impl SubPath {
+    fn new(start: [f64; 2]) -> Self {
+        Self {
+            start,
+            cursor: start,
+            segments: Vec::new(),
+            pending_curve: Vec::new(),
+            closed: false,
+        }
+    }
+
+    fn flush_curve(&mut self) {
+        if self.pending_curve.is_empty() {
+            return;
+        }
+
+        let points = std::mem::take(&mut self.pending_curve);
+        if let Some(&to) = points.last() {
+            if points.len() > 1 || !same_point(self.cursor, to) {
+                self.segments.push(SubSegment::Curve {
+                    from: self.cursor,
+                    points,
+                });
+            }
+            self.cursor = to;
+        }
+    }
+
+    fn finish(mut self) -> Self {
+        self.flush_curve();
+        if self.closed && !same_point(self.cursor, self.start) {
+            let from = self.cursor;
+            self.cursor = self.start;
+            self.segments.push(SubSegment::Line {
+                from,
+                to: self.start,
+            });
+        }
+        if same_point(self.cursor, self.start) {
+            self.closed = true;
+        }
+        self
+    }
+}
+
+pub(crate) fn extract_graphics(page: &PdfPage<'_>) -> Result<Vec<GraphicPrimitive>, PdfError> {
+    let page_height = page.height().value as f64;
+    let mut primitives = Vec::new();
+
+    for object in page.objects().iter() {
+        let Some(path) = object.as_path_object() else {
+            continue;
+        };
+
+        let fill_mode = path.fill_mode().unwrap_or(PdfPathFillMode::None);
+        let stroked = path.is_stroked().unwrap_or(false);
+        if fill_mode == PdfPathFillMode::None && !stroked {
+            // Invisible path (neither filled nor stroked): nothing to draw.
+            continue;
+        }
+
+        let matrix = path
+            .matrix()
+            .map_err(|err| PdfError::Decode(format!("cannot read path matrix: {err}")))?;
+        let style = Style {
+            stroke_color: if stroked {
+                path.stroke_color().map(color_hex).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            fill_color: if fill_mode != PdfPathFillMode::None {
+                path.fill_color().map(color_hex).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            stroke_width: if stroked {
+                path.stroke_width()
+                    .map(|width| f64::from(width.value))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            },
+        };
+
+        let mut subpaths = Vec::new();
+        let mut current: Option<SubPath> = None;
+
+        for segment in path.segments().transform(matrix).iter() {
+            let (x, y) = segment.point();
+            let (x, y) = (f64::from(x.value), f64::from(y.value));
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            // PDFium uses a bottom-left origin; the rest of the pipeline uses
+            // a top-left origin.
+            let point = [x, page_height - y];
+            let close = segment.is_close();
+
+            match segment.segment_type() {
+                PdfPathSegmentType::MoveTo => {
+                    if let Some(subpath) = current.replace(SubPath::new(point)) {
+                        subpaths.push(subpath.finish());
+                    }
+                }
+                PdfPathSegmentType::LineTo => {
+                    let subpath = current.get_or_insert_with(|| SubPath::new(point));
+                    subpath.flush_curve();
+                    if !same_point(subpath.cursor, point) {
+                        subpath.segments.push(SubSegment::Line {
+                            from: subpath.cursor,
+                            to: point,
+                        });
+                    }
+                    subpath.cursor = point;
+                    if close {
+                        subpath.closed = true;
+                    }
+                }
+                PdfPathSegmentType::BezierTo => {
+                    let subpath = current.get_or_insert_with(|| SubPath::new(point));
+                    subpath.pending_curve.push(point);
+                    if subpath.pending_curve.len() == 3 {
+                        subpath.flush_curve();
+                    }
+                    if close {
+                        subpath.closed = true;
+                    }
+                }
+                PdfPathSegmentType::Unknown => {}
+            }
+        }
+
+        if let Some(subpath) = current {
+            subpaths.push(subpath.finish());
+        }
+
+        for subpath in subpaths {
+            emit_subpath(&subpath, &style, &mut primitives);
+        }
+    }
+
+    Ok(primitives)
+}
+
+fn emit_subpath(subpath: &SubPath, style: &Style, out: &mut Vec<GraphicPrimitive>) {
+    if let Some(bbox) = rectangle_bounds(subpath) {
+        out.push(primitive(GraphicKind::Rect, bbox, style));
+        return;
+    }
+
+    for segment in &subpath.segments {
+        match segment {
+            SubSegment::Line { from, to } => {
+                if let Some(bbox) = bounds_of(&[*from, *to]) {
+                    out.push(primitive(GraphicKind::Line, bbox, style));
+                }
+            }
+            SubSegment::Curve { from, points } => {
+                let mut all = Vec::with_capacity(points.len() + 1);
+                all.push(*from);
+                all.extend_from_slice(points);
+                if let Some(bbox) = bounds_of(&all) {
+                    out.push(primitive(GraphicKind::Curve, bbox, style));
+                }
+            }
+        }
+    }
+}
+
+fn primitive(kind: GraphicKind, bbox: BBox, style: &Style) -> GraphicPrimitive {
+    GraphicPrimitive {
+        kind,
+        bbox,
+        stroke_color: style.stroke_color.clone(),
+        fill_color: style.fill_color.clone(),
+        stroke_width: style.stroke_width,
+    }
+}
+
+/// Returns the bounding box of a closed, axis-aligned four-corner sub-path.
+fn rectangle_bounds(subpath: &SubPath) -> Option<BBox> {
+    if !subpath.closed {
+        return None;
+    }
+
+    let mut points = vec![subpath.start];
+    for segment in &subpath.segments {
+        match segment {
+            SubSegment::Line { from, to } => {
+                if !same_point(*from, *points.last()?) {
+                    return None;
+                }
+                points.push(*to);
+            }
+            SubSegment::Curve { .. } => return None,
+        }
+    }
+
+    // Drop the explicit closing point (it repeats the sub-path start).
+    if points.len() > 1 && same_point(*points.last()?, subpath.start) {
+        points.pop();
+    }
+    if points.len() != 4 {
+        return None;
+    }
+
+    let mut xs: Vec<f64> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    for point in &points {
+        if !xs.iter().any(|x| (x - point[0]).abs() < EPSILON) {
+            xs.push(point[0]);
+        }
+        if !ys.iter().any(|y| (y - point[1]).abs() < EPSILON) {
+            ys.push(point[1]);
+        }
+    }
+    if xs.len() != 2 || ys.len() != 2 {
+        return None;
+    }
+
+    for index in 0..4 {
+        let a = points[index];
+        let b = points[(index + 1) % 4];
+        let dx = (a[0] - b[0]).abs();
+        let dy = (a[1] - b[1]).abs();
+        let horizontal = dy < EPSILON && dx > EPSILON;
+        let vertical = dx < EPSILON && dy > EPSILON;
+        if !horizontal && !vertical {
+            return None;
+        }
+    }
+
+    let x0 = xs[0].min(xs[1]);
+    let x1 = xs[0].max(xs[1]);
+    let y0 = ys[0].min(ys[1]);
+    let y1 = ys[0].max(ys[1]);
+    Some([x0, y0, x1, y1])
+}
+
+fn bounds_of(points: &[[f64; 2]]) -> Option<BBox> {
+    let first = *points.first()?;
+    let mut x0 = first[0];
+    let mut y0 = first[1];
+    let mut x1 = first[0];
+    let mut y1 = first[1];
+    for point in &points[1..] {
+        x0 = x0.min(point[0]);
+        y0 = y0.min(point[1]);
+        x1 = x1.max(point[0]);
+        y1 = y1.max(point[1]);
+    }
+    let bbox = [x0, y0, x1, y1];
+    bbox.iter().all(|value| value.is_finite()).then_some(bbox)
+}
+
+fn same_point(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() < EPSILON && (a[1] - b[1]).abs() < EPSILON
+}
+
+fn color_hex(color: PdfColor) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        color.red(),
+        color.green(),
+        color.blue()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(from: [f64; 2], to: [f64; 2]) -> SubSegment {
+        SubSegment::Line { from, to }
+    }
+
+    #[test]
+    fn rectangle_bounds_requires_closed_axis_aligned_quad() {
+        let mut rect = SubPath::new([10.0, 20.0]);
+        rect.segments = vec![
+            line([10.0, 20.0], [110.0, 20.0]),
+            line([110.0, 20.0], [110.0, 70.0]),
+            line([110.0, 70.0], [10.0, 70.0]),
+            line([10.0, 70.0], [10.0, 20.0]),
+        ];
+        rect.closed = true;
+        assert_eq!(rectangle_bounds(&rect), Some([10.0, 20.0, 110.0, 70.0]));
+
+        // Same corners, but open: not a rectangle primitive.
+        rect.closed = false;
+        assert_eq!(rectangle_bounds(&rect), None);
+
+        // Closed quad with a diagonal edge: not axis aligned.
+        let mut diagonal = SubPath::new([0.0, 0.0]);
+        diagonal.segments = vec![
+            line([0.0, 0.0], [10.0, 0.0]),
+            line([10.0, 0.0], [10.0, 10.0]),
+            line([10.0, 10.0], [0.0, 10.0]),
+            line([0.0, 10.0], [5.0, 20.0]),
+            line([5.0, 20.0], [0.0, 0.0]),
+        ];
+        diagonal.closed = true;
+        assert_eq!(rectangle_bounds(&diagonal), None);
+    }
+
+    #[test]
+    fn finish_flushes_curve_and_adds_closing_line() {
+        let mut subpath = SubPath::new([0.0, 0.0]);
+        subpath.pending_curve = vec![[1.0, 2.0], [2.0, 2.0], [3.0, 0.0]];
+        subpath.closed = true;
+        let subpath = subpath.finish();
+
+        assert_eq!(subpath.segments.len(), 2);
+        match &subpath.segments[0] {
+            SubSegment::Curve { from, points } => {
+                assert_eq!(*from, [0.0, 0.0]);
+                assert_eq!(points, &vec![[1.0, 2.0], [2.0, 2.0], [3.0, 0.0]]);
+            }
+            SubSegment::Line { .. } => panic!("expected curve"),
+        }
+        match &subpath.segments[1] {
+            SubSegment::Line { from, to } => {
+                assert_eq!(*from, [3.0, 0.0]);
+                assert_eq!(*to, [0.0, 0.0]);
+            }
+            SubSegment::Curve { .. } => panic!("expected closing line"),
+        }
+    }
+}

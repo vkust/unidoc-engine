@@ -1,5 +1,5 @@
-//! UniDoc PDFium layer: document metadata, page sizes, characters and
-//! page rasterization.
+//! UniDoc PDFium layer: document metadata, page sizes, characters, vector
+//! graphics, raster images and page/region rasterization.
 //!
 //! PDFium is bound once per process. With the `pdfium-bundled/bundled`
 //! feature the library is embedded in the binary and extracted to the cache
@@ -7,17 +7,29 @@
 //! `PDFIUM_PATH` to load a specific library file instead.
 
 mod chars;
+mod graphics;
+mod images;
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 use image::RgbImage;
 use pdfium_render::prelude::{
-    PdfDocument, PdfDocumentMetadataTagType, PdfPage, PdfPageIndex, PdfRenderConfig, Pdfium,
-    PdfiumError, PdfiumInternalError,
+    PdfBitmap, PdfBitmapFormat, PdfDocument, PdfDocumentMetadataTagType, PdfPage, PdfPageIndex,
+    PdfRenderConfig, Pdfium, PdfiumError, PdfiumInternalError,
 };
+use unidoc_model::BBox;
 
 pub use chars::PdfChar;
+pub use graphics::{GraphicKind, GraphicPrimitive};
+pub use images::ExtractedImage;
+
+/// Maximum bitmap side accepted by [`PdfDoc::render`] and
+/// [`PdfDoc::render_region`].
+const MAX_RENDER_SIDE: f64 = 65_535.0;
+/// Maximum number of pixels accepted by [`PdfDoc::render`] and
+/// [`PdfDoc::render_region`].
+const MAX_RENDER_PIXELS: f64 = 150_000_000.0;
 
 /// Errors returned by the PDF layer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -129,6 +141,26 @@ impl PdfDoc {
         chars::extract_chars(&page, height)
     }
 
+    /// Extract vector path primitives (lines, rectangles and curves) of a
+    /// page (0-based page index).
+    ///
+    /// Bounding boxes are `[x0, top, x1, bottom]` in PDF points with a
+    /// top-left origin. Text and image objects are ignored.
+    pub fn graphics(&self, page: usize) -> Result<Vec<GraphicPrimitive>, PdfError> {
+        let page_ref = self.page(page)?;
+        graphics::extract_graphics(&page_ref)
+    }
+
+    /// Extract embedded raster images of a page (0-based page index).
+    ///
+    /// Each image is returned with its bounding box in top-left-origin PDF
+    /// points and PNG-encoded pixels. Image objects that cannot be decoded
+    /// from their embedded bitmap are rendered from the page at 150 dpi.
+    pub fn images(&self, page: usize) -> Result<Vec<ExtractedImage>, PdfError> {
+        let page_ref = self.page(page)?;
+        images::extract_images(self, page, &page_ref)
+    }
+
     /// Render a page into an RGB image at `dpi` dots per inch.
     ///
     /// The bitmap is cleared to white before drawing so transparent areas and
@@ -152,9 +184,8 @@ impl PdfDoc {
 
         // Guard against absurd DPI values exhausting memory before PDFium
         // tries to allocate the bitmap.
-        const MAX_SIDE: f64 = 65_535.0;
-        const MAX_PIXELS: f64 = 150_000_000.0;
-        if width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS {
+        if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE || width * height > MAX_RENDER_PIXELS
+        {
             return Err(PdfError::Render(format!(
                 "page {page} is too large to render: {}x{} pixels at {dpi} dpi",
                 width as i64, height as i64
@@ -167,35 +198,69 @@ impl PdfDoc {
             .render_with_config(&config)
             .map_err(|err| PdfError::Render(format!("page {page}: {err}")))?;
 
-        let (actual_width, actual_height) = (bitmap.width(), bitmap.height());
-        if actual_width <= 0 || actual_height <= 0 {
+        rgb_from_bitmap(&bitmap, page)
+    }
+
+    /// Render a rectangular region of a page (top-left-origin PDF points) into
+    /// an RGB image at `dpi` dots per inch.
+    ///
+    /// The region is placed at the top-left of the output bitmap and the
+    /// bitmap is cleared to white before drawing. An empty or non-finite
+    /// `bbox`, an invalid `dpi` or a region larger than the render limits
+    /// yields [`PdfError::Render`].
+    pub fn render_region(&self, page: usize, bbox: BBox, dpi: f32) -> Result<RgbImage, PdfError> {
+        if !dpi.is_finite() || dpi <= 0.0 {
+            return Err(PdfError::Render(format!("invalid dpi {dpi}")));
+        }
+
+        let [x0, y0, x1, y1] = bbox;
+        if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) || x1 <= x0 || y1 <= y0 {
+            return Err(PdfError::Render(format!("invalid region bbox {bbox:?}")));
+        }
+
+        let page_ref = self.page(page)?;
+        let scale = f64::from(dpi) / 72.0;
+        let width = ((x1 - x0) * scale).round();
+        let height = ((y1 - y0) * scale).round();
+
+        if !width.is_finite()
+            || !height.is_finite()
+            || width < 1.0
+            || height < 1.0
+            || width > MAX_RENDER_SIDE
+            || height > MAX_RENDER_SIDE
+            || width * height > MAX_RENDER_PIXELS
+        {
             return Err(PdfError::Render(format!(
-                "page {page}: renderer returned an empty bitmap ({actual_width}x{actual_height})"
+                "region {bbox:?} of page {page} has invalid pixel size {width}x{height} at {dpi} dpi"
             )));
         }
 
-        let rgba = bitmap.as_rgba_bytes();
-        let expected = (actual_width as usize)
-            .checked_mul(actual_height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .unwrap_or(0);
-        if rgba.len() < expected {
-            return Err(PdfError::Render(format!(
-                "page {page}: bitmap buffer is {} bytes, expected {expected}",
-                rgba.len()
-            )));
-        }
+        let width_px = width as i32;
+        let height_px = height as i32;
 
-        let mut rgb = Vec::with_capacity(expected / 4 * 3);
-        for pixel in rgba[..expected].as_chunks::<4>().0 {
-            rgb.extend_from_slice(&pixel[..3]);
-        }
+        // Pre-fill the backing buffer with opaque white so transparency
+        // composites onto paper even when the region extends beyond the page.
+        let mut pixels = vec![0xFF_u8; (width_px as usize) * (height_px as usize) * 4];
+        let config = PdfRenderConfig::new()
+            .clear_before_rendering(false)
+            .scale_page_by_factor(dpi / 72.0)
+            .set_origin(
+                (-(x0 * scale).round()) as i32,
+                (-(y0 * scale).round()) as i32,
+            );
 
-        RgbImage::from_raw(actual_width as u32, actual_height as u32, rgb).ok_or_else(|| {
-            PdfError::Render(format!(
-                "page {page}: cannot build {actual_width}x{actual_height} RGB image"
-            ))
-        })
+        let mut bitmap =
+            PdfBitmap::from_bytes(width_px, height_px, PdfBitmapFormat::BGRA, &mut pixels)
+                .map_err(|err| {
+                    PdfError::Render(format!("page {page}: cannot allocate region bitmap: {err}"))
+                })?;
+
+        page_ref
+            .render_into_bitmap_with_config(&mut bitmap, &config)
+            .map_err(|err| PdfError::Render(format!("page {page}: {err}")))?;
+
+        rgb_from_bitmap(&bitmap, page)
     }
 
     fn page(&self, index: usize) -> Result<PdfPage<'static>, PdfError> {
@@ -209,6 +274,38 @@ impl PdfDoc {
             .get(index)
             .map_err(|_| PdfError::Page(index as usize))
     }
+}
+
+fn rgb_from_bitmap(bitmap: &PdfBitmap<'_>, page: usize) -> Result<RgbImage, PdfError> {
+    let (actual_width, actual_height) = (bitmap.width(), bitmap.height());
+    if actual_width <= 0 || actual_height <= 0 {
+        return Err(PdfError::Render(format!(
+            "page {page}: renderer returned an empty bitmap ({actual_width}x{actual_height})"
+        )));
+    }
+
+    let rgba = bitmap.as_rgba_bytes();
+    let expected = (actual_width as usize)
+        .checked_mul(actual_height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(0);
+    if rgba.len() < expected {
+        return Err(PdfError::Render(format!(
+            "page {page}: bitmap buffer is {} bytes, expected {expected}",
+            rgba.len()
+        )));
+    }
+
+    let mut rgb = Vec::with_capacity(expected / 4 * 3);
+    for pixel in rgba[..expected].as_chunks::<4>().0 {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+
+    RgbImage::from_raw(actual_width as u32, actual_height as u32, rgb).ok_or_else(|| {
+        PdfError::Render(format!(
+            "page {page}: cannot build {actual_width}x{actual_height} RGB image"
+        ))
+    })
 }
 
 fn document_title(document: &PdfDocument<'_>, path: &Path) -> String {
