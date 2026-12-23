@@ -1,16 +1,19 @@
 //! UniDoc document pipeline.
 //!
-//! Turns PDF files into [`unidoc_model::Document`] values: born-digital pages
-//! go through PDFium text/graphics/images extraction, layout classification
-//! and reading-order sorting; scanned pages (fewer than [`OCR_MIN_CHARS`]
-//! non-whitespace characters) are rendered and either OCR'd with the compact
-//! PP-OCR models or replaced by a single page image when OCR is disabled.
-//! OCR models are loaded lazily, so digital documents never touch them.
+//! Turns PDF files and standalone images into [`unidoc_model::Document`]
+//! values: born-digital PDF pages go through PDFium text/graphics/images
+//! extraction, layout classification and reading-order sorting; scanned PDF
+//! pages (fewer than [`OCR_MIN_CHARS`] non-whitespace characters) and
+//! standalone images are either OCR'd with the compact PP-OCR models or
+//! replaced by a single image block when OCR is disabled. OCR models are
+//! loaded lazily, so digital documents never touch them.
 
 #![forbid(unsafe_code)]
 
 mod background;
 mod image_fit;
+mod image_pipeline;
+mod ocr_support;
 mod pdf_pipeline;
 
 use std::path::{Path, PathBuf};
@@ -19,6 +22,7 @@ use unidoc_model::Document;
 use unidoc_ocr::OcrError;
 
 pub use image_fit::a4_layout;
+pub use image_pipeline::parse_image;
 pub use pdf_pipeline::parse_pdf;
 
 /// Minimum number of non-whitespace characters for a page to take the digital
@@ -47,16 +51,19 @@ impl EngineError {
     /// Map an OCR error into the engine error type, preserving the
     /// `fetch_models.py` / `UNIDOC_MODELS_DIR` recovery hint.
     pub(crate) fn from_ocr(err: OcrError) -> Self {
-        let message = err.to_string();
-        let message =
-            if message.contains("fetch_models.py") || message.contains("UNIDOC_MODELS_DIR") {
-                message
-            } else {
-                format!("{message}; run scripts/fetch_models.py or set UNIDOC_MODELS_DIR")
-            };
         match err {
-            OcrError::Image(_) => EngineError::Input(message),
-            OcrError::MissingModel(_) | OcrError::Model(_) | OcrError::Inference(_) => {
+            // Image decode failures are plain input errors; model hints
+            // would only mislead the user.
+            OcrError::Image(detail) => EngineError::Input(format!("cannot read image: {detail}")),
+            other => {
+                let message = other.to_string();
+                let message = if message.contains("fetch_models.py")
+                    || message.contains("UNIDOC_MODELS_DIR")
+                {
+                    message
+                } else {
+                    format!("{message}; run scripts/fetch_models.py or set UNIDOC_MODELS_DIR")
+                };
                 EngineError::Ocr(message)
             }
         }
@@ -132,7 +139,7 @@ pub fn parse_file(path: &Path, opts: &ParseOptions) -> Result<Document, EngineEr
         return parse_pdf(path, opts);
     }
     if is_image_extension(path) {
-        return parse_image_pending(path);
+        return parse_image(path, opts);
     }
     let bytes = std::fs::read(path).map_err(|err| {
         EngineError::Input(format!("cannot read input file {}: {err}", path.display()))
@@ -141,7 +148,7 @@ pub fn parse_file(path: &Path, opts: &ParseOptions) -> Result<Document, EngineEr
         return parse_pdf(path, opts);
     }
     if sniff_is_image(&bytes) {
-        return parse_image_pending(path);
+        return parse_image(path, opts);
     }
     Err(EngineError::Input(format!(
         "unsupported input file {}: expected a PDF or an image",
@@ -149,12 +156,35 @@ pub fn parse_file(path: &Path, opts: &ParseOptions) -> Result<Document, EngineEr
     )))
 }
 
-/// Placeholder for standalone image input; the image pipeline is added by the
-/// next task. Keeping the dispatch here lets Task 13 plug in `parse_image`
-/// without touching the PDF path.
-fn parse_image_pending(path: &Path) -> Result<Document, EngineError> {
-    Err(EngineError::Input(format!(
-        "image input is not implemented yet: {}",
-        path.display()
-    )))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_ocr_keeps_image_errors_as_plain_input_errors() {
+        let err = EngineError::from_ocr(OcrError::Image("corrupt.png: invalid data".to_string()));
+        assert!(matches!(err, EngineError::Input(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "cannot read image: corrupt.png: invalid data"
+        );
+    }
+
+    #[test]
+    fn from_ocr_preserves_or_adds_the_models_hint_for_ocr_errors() {
+        let missing = EngineError::from_ocr(OcrError::MissingModel(
+            "manifest.json not found; run scripts/fetch_models.py".to_string(),
+        ));
+        assert!(matches!(missing, EngineError::Ocr(_)), "{missing:?}");
+        assert_eq!(
+            missing.to_string(),
+            "OCR model files are missing (manifest.json not found; run scripts/fetch_models.py); run scripts/fetch_models.py or set UNIDOC_MODELS_DIR"
+        );
+
+        let inference = EngineError::from_ocr(OcrError::Inference("timeout".to_string()));
+        assert!(matches!(inference, EngineError::Ocr(_)), "{inference:?}");
+        assert!(inference
+            .to_string()
+            .ends_with("run scripts/fetch_models.py or set UNIDOC_MODELS_DIR"));
+    }
 }

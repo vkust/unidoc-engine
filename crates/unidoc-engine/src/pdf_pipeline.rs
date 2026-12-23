@@ -1,22 +1,21 @@
 //! Per-page PDF parsing pipeline: born-digital pages through PDFium/layout,
 //! scanned pages through rendered OCR or a page-image fallback.
 
-use std::io::Cursor;
 use std::path::Path;
 
-use image::{DynamicImage, ImageFormat, RgbImage};
+use image::RgbImage;
 use unidoc_layout::blocks::{classify_lines, separate_furniture};
 use unidoc_layout::columns::reading_order;
 use unidoc_layout::lines::lines_from_chars;
-use unidoc_layout::ocr_layout::{ocr_blocks, OcrLayoutContext, OcrLineInput, RectMap};
-use unidoc_layout::ocr_tables::detect_raster_tables;
+use unidoc_layout::ocr_layout::{OcrLayoutContext, RectMap};
 use unidoc_layout::point_in_bbox;
 use unidoc_layout::tables::extract_vector_tables;
 use unidoc_model::{BBox, Block, BlockKind, Document, ImageAsset, Page, TextLine};
-use unidoc_ocr::{resolve_models_dir, OcrEngine, OcrLine};
+use unidoc_ocr::{resolve_models_dir, OcrEngine};
 use unidoc_pdf::{ExtractedImage, PdfChar, PdfDoc, PdfError};
 
 use crate::background::render_background;
+use crate::ocr_support::{has_text_content, ocr_layout_blocks, rgb_image_asset};
 use crate::{EngineError, ParseOptions, OCR_MIN_CHARS};
 
 /// Maximum long side of the page bitmap rendered for OCR or page-image
@@ -217,10 +216,7 @@ fn parse_ocr_page(
         page_height: height,
         map,
     };
-    let inputs: Vec<OcrLineInput> = recognized.into_iter().map(ocr_line_input).collect();
-    let (mut blocks, used) = detect_raster_tables(&rendered, &inputs, &ctx);
-    let remaining = unconsumed_lines(inputs, &used);
-    blocks.extend(ocr_blocks(&remaining, &ctx));
+    let blocks = ocr_layout_blocks(&rendered, recognized, &ctx);
 
     let blocks = if has_text_content(&blocks) {
         reading_order(blocks, width)
@@ -314,19 +310,6 @@ fn page_image_block(
     Ok(block)
 }
 
-fn rgb_image_asset(image: &RgbImage) -> Result<ImageAsset, EngineError> {
-    let mut png = Vec::new();
-    DynamicImage::ImageRgb8(image.clone())
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .map_err(|err| EngineError::Io(format!("cannot encode PNG: {err}")))?;
-    Ok(ImageAsset {
-        data: png,
-        ext: "png".to_string(),
-        width: image.width(),
-        height: image.height(),
-    })
-}
-
 fn effective_ocr_dpi(width: f64, height: f64, requested: f32) -> f32 {
     if !requested.is_finite() || requested <= 0.0 {
         return requested;
@@ -341,48 +324,6 @@ fn effective_ocr_dpi(width: f64, height: f64, requested: f32) -> f32 {
     } else {
         requested
     }
-}
-
-fn ocr_line_input(line: OcrLine) -> OcrLineInput {
-    OcrLineInput {
-        text: line.text,
-        bbox: line.bbox,
-        quad: line.quad,
-        angle: line.angle,
-        confidence: line.confidence,
-    }
-}
-
-fn unconsumed_lines(inputs: Vec<OcrLineInput>, used: &[usize]) -> Vec<OcrLineInput> {
-    if used.is_empty() {
-        return inputs;
-    }
-    let mut consumed = vec![false; inputs.len()];
-    for &index in used {
-        if let Some(slot) = consumed.get_mut(index) {
-            *slot = true;
-        }
-    }
-    inputs
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, line)| (!consumed[index]).then_some(line))
-        .collect()
-}
-
-fn has_text_content(blocks: &[Block]) -> bool {
-    blocks.iter().any(|block| {
-        if !block.text.trim().is_empty() {
-            return true;
-        }
-        block.table.as_ref().is_some_and(|table| {
-            table
-                .rows
-                .iter()
-                .flatten()
-                .any(|cell| !cell.trim().is_empty())
-        })
-    })
 }
 
 fn map_pdf_error(err: PdfError) -> EngineError {
@@ -432,42 +373,6 @@ mod tests {
         };
         let chars = vec![ch("A"), ch(" "), ch("\r"), ch("\n"), ch("б"), ch("")];
         assert_eq!(non_ws_chars(&chars), 2);
-    }
-
-    #[test]
-    fn unconsumed_lines_filters_used_indices_and_ignores_out_of_range() {
-        let input = |text: &str| OcrLineInput {
-            text: text.to_string(),
-            bbox: [0.0, 0.0, 10.0, 10.0],
-            quad: [[0.0; 2]; 4],
-            angle: 0.0,
-            confidence: 0.9,
-        };
-        let lines = vec![input("a"), input("b"), input("c")];
-        let remaining = unconsumed_lines(lines.clone(), &[1, 99]);
-        assert_eq!(
-            remaining
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "c"]
-        );
-        let untouched = unconsumed_lines(lines, &[]);
-        assert_eq!(untouched.len(), 3);
-    }
-
-    #[test]
-    fn text_content_check_includes_table_cells() {
-        assert!(!has_text_content(&[]));
-        let mut table = Block::new(BlockKind::Table, [0.0, 0.0, 10.0, 10.0]);
-        table.table = Some(unidoc_model::Table {
-            rows: vec![vec![String::new(), "  ".to_string()]],
-            ..Default::default()
-        });
-        assert!(!has_text_content(std::slice::from_ref(&table)));
-        table.table.as_mut().unwrap().rows[0][1] = "Value".to_string();
-        assert!(has_text_content(&[table]));
-        assert!(has_text_content(&[Block::paragraph("Hello", [0.0; 4])]));
     }
 
     #[test]
