@@ -3,14 +3,18 @@
 //! [`preprocess_scan`] prepares a page image for text detection and
 //! recognition and returns [`ImageTransform`] mapping processed-image pixels
 //! back to the *original* input pixels (and angles relative to the original
-//! orientation). Clean upright pages take a no-op fast path: the image bytes
-//! are returned unchanged and the transform is the identity.
+//! orientation). Clean upright pages take a cheap subsampled no-op fast path:
+//! the image bytes and transform are unchanged, and the OCR engine's internal
+//! path borrows the original image instead of cloning it.
 //!
 //! For degraded scans the pipeline applies, adaptively:
 //!
+//! * a polarity guard: dark-background / light-ink pages (dark slides,
+//!   screenshots, inverted scans) bypass normalization/deskew/upscale so the
+//!   light strokes are never blown out by dividing by a dark background;
 //! * illumination / soft-shadow normalization (background estimated from
 //!   block percentiles, dilated, smoothed and divided out) when the estimated
-//!   background varies strongly across the page;
+//!   background of a light paper page varies strongly;
 //! * light 3x3 median denoising when the bright-pixel neighbour difference is
 //!   clearly noisy;
 //! * small-angle deskew (±15°) using a horizontal projection-profile search
@@ -20,6 +24,8 @@
 //!
 //! The caller keeps the original RGB image for style extraction; only the
 //! returned [`PreprocessResult::image`] is used for detection/recognition.
+
+use std::borrow::Cow;
 
 use image::imageops::{self, FilterType};
 use image::{GrayImage, Luma, RgbImage};
@@ -57,6 +63,19 @@ const SKEW_WORKING_SIDE: u32 = 800;
 const LINE_DARK_THRESHOLD: u8 = 160;
 /// Median bright-pixel neighbour difference above which denoising runs.
 const NOISE_MEDIAN_THRESHOLD: f64 = 5.0;
+/// Subsampling stride of the cheap clean-page pre-check (~1/16 of pixels).
+const FAST_CHECK_STRIDE: u32 = 4;
+/// Pages whose median luma is below this value are dark-background
+/// (light ink on dark paper/slide) and bypass light-paper preprocessing.
+const DARK_PAGE_MEDIAN: f64 = 150.0;
+/// Fraction of pixels darker than 128 above which the page is dark-background.
+const DARK_PAGE_DARK_FRACTION: f64 = 0.55;
+/// Equivalent mid-dark guard: a non-bright page with a few bright ink pixels
+/// and almost no dark ink is light-text-on-darker-background, not a scan.
+const DARK_PAGE_MEDIAN_CEILING: f64 = 210.0;
+const DARK_PAGE_BRIGHT_MIN: f64 = 0.005;
+const DARK_PAGE_BRIGHT_MAX: f64 = 0.30;
+const DARK_PAGE_DARK_INK_MAX: f64 = 0.002;
 
 /// Preprocessed page image and the inverse mapping to the original pixels.
 #[derive(Debug, Clone)]
@@ -250,23 +269,98 @@ impl ImageTransform {
     }
 }
 
+/// Internal OCR path result: borrows the original image on the clean/no-op
+/// fast path (no clone) and owns the processed image otherwise.
+pub(crate) struct PreparedScan<'a> {
+    pub(crate) image: Cow<'a, RgbImage>,
+    pub(crate) to_original: ImageTransform,
+}
+
+/// Preprocess for the OCR engine without cloning clean images.
+pub(crate) fn preprocess_for_ocr(image: &RgbImage) -> PreparedScan<'_> {
+    let (w, h) = image.dimensions();
+    let identity = ImageTransform::identity(w, h);
+    if w < 32 || h < 32 {
+        return PreparedScan {
+            image: Cow::Borrowed(image),
+            to_original: identity,
+        };
+    }
+
+    // Cheap subsampled pre-check: one pass over ~1/16 of the pixels. Clean
+    // upright pages (and dark-background pages protected by the polarity
+    // guard) exit here before any full-resolution pass or clone.
+    let sampled = subsample_luma(image, FAST_CHECK_STRIDE);
+    let hist = luma_histogram(&sampled);
+    let total = sampled.width() * sampled.height();
+    if is_dark_background(&hist, total) || is_clean_fast_path(&sampled, &hist, w, h) {
+        return PreparedScan {
+            image: Cow::Borrowed(image),
+            to_original: identity,
+        };
+    }
+
+    prepare_scan_full(image, identity)
+}
+
 /// Preprocess an RGB scan for OCR and return the processed image together
 /// with the inverse geometry map to the original pixels.
 ///
 /// Clean upright images (uniform bright background, low noise, no confident
 /// skew, text line height already adequate) are returned unchanged with an
-/// identity transform. The input image is never mutated.
+/// identity transform via a cheap subsampled pre-check. Dark-background /
+/// light-ink pages are left unchanged by the polarity guard. The input image
+/// is never mutated.
 pub fn preprocess_scan(image: &RgbImage) -> PreprocessResult {
+    let prepared = preprocess_for_ocr(image);
+    PreprocessResult {
+        image: prepared.image.into_owned(),
+        to_original: prepared.to_original,
+    }
+}
+
+/// Cheap clean-page decision on the ~1/16 subsample: uniform bright
+/// background, low noise, no confident skew and either no dark ink or an
+/// adequate estimated text-line height. Any failed check falls through to the
+/// full-resolution pipeline.
+fn is_clean_fast_path(sampled: &GrayImage, hist: &[u32; 256], orig_w: u32, orig_h: u32) -> bool {
+    let cell = (background_cell(orig_w, orig_h) as f64 / f64::from(FAST_CHECK_STRIDE))
+        .round()
+        .max(1.0) as u32;
+    let cell = cell.min(sampled.width()).min(sampled.height()).max(1);
+    let grid = background_grid_with_cell(sampled, cell);
+    let (p05, p95) = grid.percentiles();
+    if (p95 - p05) > BG_MIN_RANGE || p05 < BG_MIN_P05 {
+        return false;
+    }
+    if estimate_noise(sampled) > NOISE_MEDIAN_THRESHOLD {
+        return false;
+    }
+    if estimate_skew(sampled) != 0.0 {
+        return false;
+    }
+    let dark_count: u32 = hist[..usize::from(LINE_DARK_THRESHOLD)].iter().sum();
+    if dark_count < 5 {
+        return true; // blank / no text bands: nothing to normalize or upscale
+    }
+    median_line_height_scaled(sampled, f64::from(FAST_CHECK_STRIDE)) >= MIN_LINE_HEIGHT
+}
+
+/// Full-resolution pipeline for pages that failed the clean fast path.
+fn prepare_scan_full<'a>(image: &'a RgbImage, identity: ImageTransform) -> PreparedScan<'a> {
     let (w, h) = image.dimensions();
-    let identity = ImageTransform::identity(w, h);
-    if w < 32 || h < 32 {
-        return PreprocessResult {
-            image: image.clone(),
+    let raw_luma = luma_image(image);
+    // Defensive polarity guard (the subsampled pre-check normally catches
+    // this): never apply light-paper background normalization to a
+    // dark-background / light-ink page.
+    let full_hist = luma_histogram(&raw_luma);
+    if is_dark_background(&full_hist, w * h) {
+        return PreparedScan {
+            image: Cow::Borrowed(image),
             to_original: identity,
         };
     }
 
-    let raw_luma = luma_image(image);
     let grid = background_grid(&raw_luma);
     let (p05, p95) = grid.percentiles();
     let needs_bg_norm = (p95 - p05) > BG_MIN_RANGE || p05 < BG_MIN_P05;
@@ -310,26 +404,99 @@ pub fn preprocess_scan(image: &RgbImage) -> PreprocessResult {
     }
 
     if !changed {
-        return PreprocessResult {
-            image: image.clone(),
+        return PreparedScan {
+            image: Cow::Borrowed(image),
             to_original: identity,
         };
     }
-    PreprocessResult {
-        image: rgb_from_gray(&current),
+    PreparedScan {
+        image: Cow::Owned(rgb_from_gray(&current)),
         to_original: transform,
     }
 }
 
+fn luma_at(image: &RgbImage, x: u32, y: u32) -> u8 {
+    let pixel = image.get_pixel(x, y);
+    ((77 * u32::from(pixel[0]) + 150 * u32::from(pixel[1]) + 29 * u32::from(pixel[2]) + 128) >> 8)
+        as u8
+}
+
 fn luma_image(image: &RgbImage) -> GrayImage {
     let (w, h) = image.dimensions();
-    GrayImage::from_fn(w, h, |x, y| {
-        let pixel = image.get_pixel(x, y);
-        let luma =
-            (77 * u32::from(pixel[0]) + 150 * u32::from(pixel[1]) + 29 * u32::from(pixel[2]) + 128)
-                >> 8;
-        Luma([luma as u8])
+    GrayImage::from_fn(w, h, |x, y| Luma([luma_at(image, x, y)]))
+}
+
+/// Subsample luma at cell centers (`offset = stride/2`) for the cheap
+/// clean-page pre-check. The returned image is ~1/stride² of the input.
+fn subsample_luma(image: &RgbImage, stride: u32) -> GrayImage {
+    let (w, h) = image.dimensions();
+    let stride = stride.max(1);
+    let offset = stride / 2;
+    let sample_len = |dim: u32| -> u32 {
+        if dim > offset {
+            (dim - offset).div_ceil(stride)
+        } else {
+            1
+        }
+    };
+    let sw = sample_len(w);
+    let sh = sample_len(h);
+    GrayImage::from_fn(sw, sh, |sx, sy| {
+        let x = (sx * stride + offset).min(w.saturating_sub(1));
+        let y = (sy * stride + offset).min(h.saturating_sub(1));
+        Luma([luma_at(image, x, y)])
     })
+}
+
+fn luma_histogram(gray: &GrayImage) -> [u32; 256] {
+    let mut hist = [0u32; 256];
+    for pixel in gray.pixels() {
+        hist[pixel[0] as usize] += 1;
+    }
+    hist
+}
+
+/// Value at quantile `q` (0..=1) of a 256-bin luma histogram.
+fn histogram_percentile(hist: &[u32; 256], total: u32, q: f64) -> f64 {
+    if total == 0 {
+        return 255.0;
+    }
+    let target = (q * f64::from(total)).ceil().max(1.0) as u32;
+    let mut acc = 0u32;
+    for (value, &count) in hist.iter().enumerate() {
+        acc += count;
+        if acc >= target {
+            return value as f64;
+        }
+    }
+    255.0
+}
+
+/// Polarity guard: true for pages whose background is dark and whose ink is
+/// lighter (inverted scans, dark slides/screenshots) or which are mostly
+/// dark. Light-paper normalization/deskew heuristics assume dark ink on a
+/// bright background; applying them to such pages can clip light strokes to
+/// white and erase text.
+fn is_dark_background(hist: &[u32; 256], total: u32) -> bool {
+    if total == 0 {
+        return false;
+    }
+    let fraction = |range: std::ops::Range<usize>| -> f64 {
+        let sum: u32 = hist[range].iter().sum();
+        f64::from(sum) / f64::from(total)
+    };
+    let median = histogram_percentile(hist, total, 0.5);
+    let dark_128 = fraction(0..128);
+    let dark_ink = fraction(0..90);
+    let bright = fraction(201..256);
+    if median < DARK_PAGE_MEDIAN || dark_128 > DARK_PAGE_DARK_FRACTION {
+        return true;
+    }
+    // Mid-dark background with sparse light ink and essentially no dark ink.
+    median < DARK_PAGE_MEDIAN_CEILING
+        && bright > DARK_PAGE_BRIGHT_MIN
+        && bright < DARK_PAGE_BRIGHT_MAX
+        && dark_ink < DARK_PAGE_DARK_INK_MAX
 }
 
 fn rgb_from_gray(gray: &GrayImage) -> RgbImage {
@@ -382,14 +549,22 @@ impl BackgroundGrid {
     }
 }
 
-fn background_grid(gray: &GrayImage) -> BackgroundGrid {
-    let (w, h) = gray.dimensions();
-    let min_dim = w.min(h);
-    let cell = ((min_dim as f64 / 24.0).round() as u32)
+fn background_cell(w: u32, h: u32) -> u32 {
+    ((w.min(h) as f64 / 24.0).round() as u32)
         .clamp(4, BG_CELL_MAX)
         .min(w)
         .min(h)
-        .max(1);
+        .max(1)
+}
+
+fn background_grid(gray: &GrayImage) -> BackgroundGrid {
+    let (w, h) = gray.dimensions();
+    background_grid_with_cell(gray, background_cell(w, h))
+}
+
+fn background_grid_with_cell(gray: &GrayImage, cell: u32) -> BackgroundGrid {
+    let (w, h) = gray.dimensions();
+    let cell = cell.min(w).min(h).max(1);
     let cols = w.div_ceil(cell) as usize;
     let rows = h.div_ceil(cell) as usize;
     let mut raw = vec![0.0f64; cols * rows];
@@ -617,8 +792,14 @@ fn estimate_skew(gray: &GrayImage) -> f64 {
 /// Estimate the median text-line height (pixels) from dark-pixel row bands.
 /// Returns `0.0` when no plausible bands are found.
 fn median_line_height(gray: &GrayImage) -> f64 {
+    median_line_height_scaled(gray, 1.0)
+}
+
+/// Like [`median_line_height`] on a downscaled/subsampled luma image, where
+/// one row represents `row_scale` original pixels.
+fn median_line_height_scaled(gray: &GrayImage, row_scale: f64) -> f64 {
     let (w, h) = gray.dimensions();
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || row_scale.is_nan() || row_scale <= 0.0 {
         return 0.0;
     }
     let mut row_counts = vec![0u32; h as usize];
@@ -646,18 +827,18 @@ fn median_line_height(gray: &GrayImage) -> f64 {
         } else if start.is_some() {
             gap += 1;
             if gap > 2 {
-                let height = end - start.unwrap() + 1;
-                if (5..=120).contains(&height) {
-                    heights.push(f64::from(height));
+                let height = (end - start.unwrap() + 1) as f64 * row_scale;
+                if (5.0..=120.0).contains(&height) {
+                    heights.push(height);
                 }
                 start = None;
             }
         }
     }
     if let Some(s) = start {
-        let height = end - s + 1;
-        if (5..=120).contains(&height) {
-            heights.push(f64::from(height));
+        let height = (end - s + 1) as f64 * row_scale;
+        if (5.0..=120.0).contains(&height) {
+            heights.push(height);
         }
     }
     if heights.is_empty() {
@@ -733,4 +914,55 @@ fn warp_bicubic(gray: &GrayImage, transform: &ImageTransform) -> GrayImage {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    fn fixture(name: &str) -> RgbImage {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/images")
+            .join(name);
+        image::open(path).unwrap().to_rgb8()
+    }
+
+    #[test]
+    fn preprocess_for_ocr_borrows_clean_image_and_owns_degraded_ones() {
+        let upright = fixture("ocr_upright.png");
+        let prepared = preprocess_for_ocr(&upright);
+        match &prepared.image {
+            Cow::Borrowed(borrowed) => assert!(std::ptr::eq(*borrowed, &upright)),
+            Cow::Owned(_) => panic!("clean upright image must take the borrowed fast path"),
+        }
+        assert!(prepared.to_original.is_identity());
+
+        for name in ["ocr_skew_shadow.png", "ocr_lowdpi.png"] {
+            let img = fixture(name);
+            let prepared = preprocess_for_ocr(&img);
+            assert!(
+                matches!(prepared.image, Cow::Owned(_)),
+                "{name} must be processed (owned image)"
+            );
+            assert!(!prepared.to_original.is_identity(), "{name}");
+        }
+    }
+
+    #[test]
+    fn preprocess_for_ocr_borrows_blank_and_inverted_pages() {
+        let blank = RgbImage::from_pixel(320, 200, Rgb([255, 255, 255]));
+        let prepared = preprocess_for_ocr(&blank);
+        assert!(matches!(prepared.image, Cow::Borrowed(_)));
+        assert!(prepared.to_original.is_identity());
+
+        let upright = fixture("ocr_upright.png");
+        let inverted = RgbImage::from_fn(upright.width(), upright.height(), |x, y| {
+            let pixel = upright.get_pixel(x, y);
+            Rgb([255 - pixel[0], 255 - pixel[1], 255 - pixel[2]])
+        });
+        let prepared = preprocess_for_ocr(&inverted);
+        assert!(matches!(prepared.image, Cow::Borrowed(_)));
+        assert!(prepared.to_original.is_identity());
+    }
 }

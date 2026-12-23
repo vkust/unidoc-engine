@@ -16,7 +16,7 @@ use unidoc_model::BBox;
 use crate::classify::Classifier;
 use crate::detect::{DetBox, Detector};
 use crate::models::{load_and_verify, read_dict_lines};
-use crate::preprocess::{preprocess_scan, ImageTransform};
+use crate::preprocess::{preprocess_for_ocr, ImageTransform};
 use crate::recognize::{is_cyrillic_char, Recognizer};
 use crate::OcrError;
 
@@ -252,7 +252,9 @@ impl OcrEngine {
             return Ok(Vec::new());
         }
         if options.preprocessing {
-            let prepared = preprocess_scan(image);
+            let prepared = preprocess_for_ocr(image);
+            // `recognize_lines` reads the processed image; on the clean fast
+            // path this borrows `image` without cloning it.
             self.recognize_lines(&prepared.image, &prepared.to_original)
         } else {
             let identity = ImageTransform::identity(orig_w, orig_h);

@@ -33,6 +33,10 @@ fn joined_text(lines: &[unidoc_ocr::OcrLine]) -> String {
         .join("\n")
 }
 
+fn rgb_luma(pixel: &Rgb<u8>) -> u32 {
+    (77 * u32::from(pixel[0]) + 150 * u32::from(pixel[1]) + 29 * u32::from(pixel[2]) + 128) >> 8
+}
+
 fn assert_close_point(actual: [f64; 2], expected: [f64; 2], eps: f64) {
     assert!(
         (actual[0] - expected[0]).abs() <= eps && (actual[1] - expected[1]).abs() <= eps,
@@ -211,6 +215,61 @@ fn preprocess_upright_clean_image_is_identity() {
         [10.0, 20.0, 300.0, 100.0]
     );
     assert_eq!(result.to_original.map_angle(0.0), 0.0);
+}
+
+#[test]
+fn preprocess_inverted_light_on_dark_image_is_not_blown_out() {
+    let upright = load("ocr_upright.png");
+    let (w, h) = upright.dimensions();
+    // Inverted RGB: light strokes on a dark background (inverted scan or dark
+    // slide). Illumination normalization must not erase the light text.
+    let inverted = RgbImage::from_fn(w, h, |x, y| {
+        let pixel = upright.get_pixel(x, y);
+        Rgb([255 - pixel[0], 255 - pixel[1], 255 - pixel[2]])
+    });
+    let result = preprocess_scan(&inverted);
+    assert_eq!(result.image.dimensions(), inverted.dimensions());
+    assert_eq!(
+        result.image.as_raw(),
+        inverted.as_raw(),
+        "dark-background page must be returned unchanged"
+    );
+    assert!(result.to_original.is_identity());
+    let dark_pixels = inverted.pixels().filter(|p| rgb_luma(p) < 40).count();
+    let bright_pixels = result.image.pixels().filter(|p| rgb_luma(p) > 230).count();
+    assert!(
+        dark_pixels > (w * h) as usize / 2,
+        "inverted control should be mostly dark"
+    );
+    assert!(
+        bright_pixels > 1_000,
+        "light strokes must survive preprocessing ({bright_pixels} bright px)"
+    );
+}
+
+#[test]
+fn preprocess_dark_background_with_gradient_and_light_text_is_identity() {
+    // Dark gradient slide with bright text bars: dividing by the dark local
+    // background would clip both background and strokes to white.
+    let (w, h) = (600u32, 240u32);
+    let mut img = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let background = 25 + (85 * x / (w - 1)) as u8;
+            let value = if (60..80).contains(&y) || (150..170).contains(&y) {
+                240
+            } else {
+                background
+            };
+            img.put_pixel(x, y, Rgb([value, value, value]));
+        }
+    }
+    let result = preprocess_scan(&img);
+    assert!(result.to_original.is_identity());
+    assert_eq!(result.image.as_raw(), img.as_raw());
+    assert_eq!(result.image.get_pixel(10, 10)[0], img.get_pixel(10, 10)[0]);
+    assert_eq!(result.image.get_pixel(300, 70)[0], 240);
+    assert!(result.image.get_pixel(590, 120)[0] < 120);
 }
 
 #[test]
