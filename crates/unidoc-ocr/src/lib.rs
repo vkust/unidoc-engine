@@ -5,10 +5,23 @@
 //! EXIF orientation is applied, transparency is flattened onto white, and
 //! the original file bytes are kept only when they can be embedded as-is
 //! (single-frame opaque PNG/JPEG without rotation).
+//!
+//! The OCR pipeline runs compact PP-OCR ONNX models (DBNet detector, 0°/180°
+//! line classifier, Cyrillic and Latin recognizers) whose files are pinned by
+//! size and SHA-256 in `models/manifest.json` and fetched with
+//! `scripts/fetch_models.py`.
 
+mod classify;
+mod detect;
 mod image_input;
+mod models;
+mod ocr;
+mod recognize;
 
 pub use image_input::{decode_image_file, DecodedFrame, OriginalBytes};
+pub use models::{resolve_models_dir, ModelManifest, ModelSpec};
+pub use ocr::{OcrEngine, OcrLine};
+pub use recognize::ctc_decode;
 
 /// Errors returned by the OCR crate.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

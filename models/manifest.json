@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "name": "det",
+      "kind": "det",
+      "file": "det.onnx",
+      "sha256": "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+      "bytes": 4819576,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx"
+    },
+    {
+      "name": "cls",
+      "kind": "cls",
+      "file": "cls.onnx",
+      "sha256": "54379ae5174d026780215fc748a7f31910dee36818e63d49e17dc598ecc82df7",
+      "bytes": 1018508,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv5/cls/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"
+    },
+    {
+      "name": "rec_cyrillic",
+      "kind": "rec",
+      "file": "rec_cyrillic.onnx",
+      "sha256": "90f761b4bfcce0c8c561c0cb5c887b0971d3ec01c32164bdf7374a35b0982711",
+      "bytes": 8074092,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile.onnx",
+      "dict": "cyrillic_dict.txt"
+    },
+    {
+      "name": "rec_latin",
+      "kind": "rec",
+      "file": "rec_latin.onnx",
+      "sha256": "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a",
+      "bytes": 7904513,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx",
+      "dict": "latin_dict.txt"
+    },
+    {
+      "name": "dict_cyrillic",
+      "kind": "dict",
+      "file": "cyrillic_dict.txt",
+      "sha256": "db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba",
+      "bytes": 2781,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile/ppocrv5_cyrillic_dict.txt"
+    },
+    {
+      "name": "dict_latin",
+      "kind": "dict",
+      "file": "latin_dict.txt",
+      "sha256": "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff",
+      "bytes": 1634,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile/ppocrv5_latin_dict.txt"
+    }
+  ]
+}

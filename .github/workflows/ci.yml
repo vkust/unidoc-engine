@@ -12,9 +12,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: unidoc-models-${{ hashFiles('models/manifest.json') }}
+      - name: Fetch verified OCR models
+        run: python scripts/fetch_models.py --out models
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          UNIDOC_MODELS_DIR: ${{ github.workspace }}/models
 
   licenses:
     runs-on: ubuntu-latest
