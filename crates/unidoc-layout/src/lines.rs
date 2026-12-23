@@ -20,7 +20,15 @@ const SPLIT_MIN_GAP: f64 = 24.0;
 /// Minimum width (PDF points) of a vertical strip that is empty in most text
 /// rows to count as a column gutter. Bins in a gutter are crossed only by
 /// full-width elements (titles, abstracts, figures).
-const MIN_GUTTER_WIDTH: f64 = 10.0;
+pub(crate) const MIN_GUTTER_WIDTH: f64 = 10.0;
+/// Upper bound on coverage-profile bins: page geometry from user PDFs must
+/// never drive an unbounded allocation (for example a glyph at x = 1e9).
+pub(crate) const MAX_COVERAGE_BINS: usize = 4096;
+/// Tolerance (fraction of the page's long side, clamped) for keeping glyphs
+/// whose centre is just outside the page box.
+const PAGE_GLYPH_MARGIN_RATIO: f64 = 0.02;
+const PAGE_GLYPH_MARGIN_MIN: f64 = 4.0;
+const PAGE_GLYPH_MARGIN_MAX: f64 = 36.0;
 /// A run of low-coverage bins is a gutter when its densest bin is at most this
 /// share of the lower average coverage on the 40pt strips beside it. Comparing
 /// with the sides (instead of a page-wide median) keeps a sparse column — for
@@ -445,13 +453,19 @@ fn detect_column_gutters(rows: &[Row]) -> Option<Vec<(f64, f64)>> {
     if !min_x.is_finite() || !max_x.is_finite() || max_x - min_x < 20.0 {
         return None;
     }
-    let start = min_x.floor() as i64;
-    let end = max_x.ceil() as i64;
-    let bin_count = (end - start).max(1) as usize;
-    // Count glyph centres per 1pt bin: columns fill their bins densely. A
-    // real gutter is a deep valley compared with both adjacent columns even
-    // when full-width titles or captions cross it; a justified single-column
-    // page has no persistent deep valley at all.
+    let start = min_x.floor();
+    let end = max_x.ceil();
+    let span = end - start;
+    if !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    // Scale bins up on huge pages instead of allocating one bin per point.
+    let bin_width = (span / MAX_COVERAGE_BINS as f64).max(1.0);
+    let bin_count = ((span / bin_width).ceil() as usize).clamp(1, MAX_COVERAGE_BINS);
+    // Count glyph centres per bin: columns fill their bins densely. A real
+    // gutter is a deep valley compared with both adjacent columns even when
+    // full-width titles or captions cross it; a justified single-column page
+    // has no persistent deep valley at all.
     let mut coverage = vec![0usize; bin_count];
     for row in rows {
         for glyph in &row.glyphs {
@@ -459,11 +473,13 @@ fn detect_column_gutters(rows: &[Row]) -> Option<Vec<(f64, f64)>> {
                 continue;
             }
             let center = (glyph.bbox[0] + glyph.bbox[2]) / 2.0;
-            let bin = ((center.floor() as i64) - start).clamp(0, bin_count as i64 - 1) as usize;
+            let bin = (((center - start) / bin_width).floor() as i64).clamp(0, bin_count as i64 - 1)
+                as usize;
             coverage[bin] += 1;
         }
     }
-    let gutters = find_column_gutters(&coverage);
+    let min_width_bins = (MIN_GUTTER_WIDTH / bin_width).ceil().max(1.0) as usize;
+    let gutters = find_column_gutters(&coverage, min_width_bins);
     // A page dense enough to evaluate columns but with no valleys is a normal
     // single-column page: return an empty gutter list (not `None`), so rows
     // are not split by the wide-gap fallback (justified text can stretch word
@@ -473,23 +489,29 @@ fn detect_column_gutters(rows: &[Row]) -> Option<Vec<(f64, f64)>> {
             .into_iter()
             .map(|(run_start, run_end)| {
                 (
-                    start as f64 + run_start as f64,
-                    start as f64 + run_end as f64,
+                    start + run_start as f64 * bin_width,
+                    start + run_end as f64 * bin_width,
                 )
             })
             .collect(),
     )
 }
 
-/// Find deep, wide valleys in a 1pt-bin coverage profile.
+/// Find deep, wide valleys in a coverage profile.
 ///
-/// For every threshold the profile is split into maximal low runs. A run is a
-/// column gutter when it is at least [`MIN_GUTTER_WIDTH`] wide, does not touch
-/// the outer edges, is at most [`GUTTER_SIDE_RATIO`] of the average coverage on
-/// both adjacent strips, and is not nested in a wider accepted valley.
-pub(crate) fn find_column_gutters(coverage: &[usize]) -> Vec<(usize, usize)> {
+/// `min_width_bins` is the minimum low-run width in bins (one 1pt bin per
+/// point on normal pages, larger on scaled huge pages). For every threshold
+/// the profile is split into maximal low runs. A run is a column gutter when
+/// it is wide enough, does not touch the outer edges, is at most
+/// [`GUTTER_SIDE_RATIO`] of the average coverage on both adjacent strips, and
+/// is not nested in a wider accepted valley.
+pub(crate) fn find_column_gutters(
+    coverage: &[usize],
+    min_width_bins: usize,
+) -> Vec<(usize, usize)> {
     let len = coverage.len();
-    if len < MIN_GUTTER_WIDTH as usize * 2 {
+    let min_width_bins = min_width_bins.max(1);
+    if len < min_width_bins * 2 {
         return Vec::new();
     }
     let max_threshold = coverage.iter().copied().max().unwrap_or(0).min(80);
@@ -508,7 +530,7 @@ pub(crate) fn find_column_gutters(coverage: &[usize]) -> Vec<(usize, usize)> {
             if run_start == 0 || index >= len {
                 continue;
             }
-            if (index - run_start) < MIN_GUTTER_WIDTH as usize {
+            if (index - run_start) < min_width_bins {
                 continue;
             }
             let left_start = run_start.saturating_sub(GUTTER_SIDE_WINDOW);
@@ -563,6 +585,38 @@ pub fn lines_from_chars(chars: &[PdfChar]) -> Vec<TextLine> {
     let rows = build_rows(chars);
     let gutters = detect_column_gutters(&rows);
     lines_from_rows(chars, rows, gutters)
+}
+
+/// Build lines from glyphs inside the page box, dropping off-page glyphs
+/// (PDFium may return unclamped coordinates far outside the page, which must
+/// not grow row boxes or coverage arrays).
+pub fn lines_from_chars_in_page(
+    chars: &[PdfChar],
+    page_width: f64,
+    page_height: f64,
+) -> Vec<TextLine> {
+    if !(page_width.is_finite() && page_height.is_finite() && page_width > 0.0 && page_height > 0.0)
+    {
+        return lines_from_chars(chars);
+    }
+    let margin = (PAGE_GLYPH_MARGIN_RATIO * page_width.max(page_height))
+        .clamp(PAGE_GLYPH_MARGIN_MIN, PAGE_GLYPH_MARGIN_MAX);
+    let filtered: Vec<PdfChar> = chars
+        .iter()
+        .filter(|ch| {
+            if !ch.bbox.iter().all(|value| value.is_finite()) {
+                return false;
+            }
+            let center_x = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+            let center_y = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+            center_x >= -margin
+                && center_x <= page_width + margin
+                && center_y >= -margin
+                && center_y <= page_height + margin
+        })
+        .cloned()
+        .collect();
+    lines_from_chars(&filtered)
 }
 
 fn build_rows(chars: &[PdfChar]) -> Vec<Row> {

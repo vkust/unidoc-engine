@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 
 use unidoc_model::{Block, BlockKind, TextLine};
 
-use crate::lines::find_column_gutters;
+use crate::lines::{find_column_gutters, MAX_COVERAGE_BINS, MIN_GUTTER_WIDTH};
 
 /// Occupancy profile resolution: 1 bin = 1% of the page width.
 const BINS: usize = 100;
@@ -221,28 +221,37 @@ fn detect_block_columns(blocks: &[Block], page_width: f64) -> Vec<(f64, f64)> {
     if !min_x.is_finite() || !max_x.is_finite() || max_x - min_x < 20.0 {
         return Vec::new();
     }
-    let start = min_x.floor() as i64;
-    let end = max_x.ceil() as i64;
-    let bin_count = (end - start).max(1) as usize;
+    let start = min_x.floor();
+    let end = max_x.ceil();
+    let span = end - start;
+    if !span.is_finite() || span <= 0.0 {
+        return Vec::new();
+    }
+    // Cap the profile allocation on huge/extreme page widths.
+    let bin_width = (span / MAX_COVERAGE_BINS as f64).max(1.0);
+    let bin_count = ((span / bin_width).ceil() as usize).clamp(1, MAX_COVERAGE_BINS);
     let mut coverage = vec![0usize; bin_count];
     for &(x0, x1) in &spans {
-        let b0 = ((x0.floor() as i64) - start).clamp(0, bin_count as i64 - 1) as usize;
-        let b1 = ((x1.ceil() as i64) - start).clamp(0, bin_count as i64 - 1) as usize;
+        let b0 = (((x0.floor() - start) / bin_width).floor() as i64).clamp(0, bin_count as i64 - 1)
+            as usize;
+        let b1 = (((x1.ceil() - start) / bin_width).ceil() as i64).clamp(0, bin_count as i64 - 1)
+            as usize;
         for slot in &mut coverage[b0..=b1] {
             *slot += 1;
         }
     }
-    let gutters = find_column_gutters(&coverage);
+    let min_width_bins = (MIN_GUTTER_WIDTH / bin_width).ceil().max(1.0) as usize;
+    let gutters = find_column_gutters(&coverage, min_width_bins);
     if gutters.is_empty() {
         return Vec::new();
     }
     let mut columns = Vec::new();
-    let mut left = start as f64;
+    let mut left = start;
     for (g0, g1) in gutters {
-        columns.push((left, start as f64 + g0 as f64));
-        left = start as f64 + g1 as f64;
+        columns.push((left, start + g0 as f64 * bin_width));
+        left = start + g1 as f64 * bin_width;
     }
-    columns.push((left, end as f64));
+    columns.push((left, end));
     columns
         .into_iter()
         .filter(|&(a, b)| b - a >= MIN_COLUMN_WIDTH)

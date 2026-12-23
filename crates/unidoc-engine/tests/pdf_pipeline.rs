@@ -195,7 +195,7 @@ fn partial_scan_is_routed_to_ocr() {
     let doc = parse_pdf(
         &fixture("partial_scan.pdf"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ocr_enabled: false,
             ..ParseOptions::default()
         },
@@ -209,6 +209,49 @@ fn partial_scan_is_routed_to_ocr() {
     assert_eq!(page.blocks[0].bbox, [0.0, 0.0, page.width, page.height]);
     let asset = page.blocks[0].image.as_ref().unwrap();
     assert!(asset.width > 500 && asset.height > 500);
+
+    // With OCR enabled and no models, the scan page must attempt OCR (and
+    // report the missing models) instead of silently becoming digital.
+    let err = parse_pdf(
+        &fixture("partial_scan.pdf"),
+        &ParseOptions {
+            models_dir: Some(empty),
+            ..ParseOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::Ocr(_)), "{err:?}");
+}
+
+#[test]
+fn blank_and_short_digital_pages_stay_digital_without_models() {
+    let empty = std::env::temp_dir().join("unidoc-empty-models-sparse-digital");
+    let _ = std::fs::remove_dir_all(&empty);
+    std::fs::create_dir_all(&empty).unwrap();
+    let doc = parse_pdf(
+        &fixture("sparse_digital_report.pdf"),
+        &ParseOptions {
+            models_dir: Some(empty),
+            ..ParseOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !doc.scanned,
+        "born-digital sparse/blank pages must not use OCR"
+    );
+    assert_eq!(doc.pages.len(), 3);
+    assert!(join_text(&doc).contains("Digital report page one with plenty of body text"));
+    assert!(
+        doc.pages[1].blocks.is_empty(),
+        "blank page must have no image block"
+    );
+    assert!(join_text(&doc).contains("Approved by: A. Clerk"));
+    assert!(doc
+        .pages
+        .iter()
+        .flat_map(|page| page.blocks.iter())
+        .all(|block| block.kind != BlockKind::Image));
 }
 
 #[test]
@@ -236,6 +279,10 @@ fn partial_figure_page_in_digital_document_stays_digital() {
         "expected partial figure bbox, got {bbox:?}"
     );
     assert!(images[0].image.is_some());
+    assert!(
+        join_text(&doc).contains("Figure 1. Partial schematic"),
+        "short caption on a figure page must be preserved"
+    );
 }
 
 #[test]

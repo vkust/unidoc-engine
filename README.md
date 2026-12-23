@@ -124,8 +124,13 @@ PDF, неподдерживаемое изображение); `3` — ошиб�
 в stderr строкой `error: ...` (без трейсбека).
 
 Поддерживаемые входы: PDF (цифровые, сканы, смешанные), PNG, JPEG, WebP, BMP,
-TIFF (многокадровый), GIF; для изображений учитываются EXIF-ориентация,
-прозрачность (компоновка на белом) и многостраничность.
+TIFF (многокадровый; 8/16-бит RGB/RGBA/Gray/GrayA, а также 1-битные
+bilevel-сканы Group4/PackBits/LZW и упакованные Gray 2–7 бит), GIF;
+для изображений учитываются EXIF-ориентация, прозрачность (компоновка на
+белом) и многостраничность. Group3/Fax3-сжатие, palette-indexed
+(индексированные по палитре) TIFF и экзотические CMYK/YCbCr-варианты
+`tiff`-крейтом не поддерживаются — конвертируйте их в Group4, RGB или
+grayscale.
 
 ## Интеграция с PdfToAll
 
@@ -142,5 +147,7 @@ PdfToAll ищет бинарник через `UNIDOC_ENGINE_BIN` (или `unido
 Код проекта распространяется под MIT (см. [LICENSE](LICENSE)). Разрешённые
 лицензии зависимостей, обоснование `Unicode-3.0`/`CDLA-Permissive-2.0` и
 лицензии моделей OCR описаны в [docs/licenses.md](docs/licenses.md). В
-упаковку входят ONNX Runtime (MIT) и PDFium (BSD-3-Clause); сведения об их
-лицензиях приведены в `docs/licenses.md`.
+упаковку входят ONNX Runtime (MIT), PDFium (BSD-3-Clause) и веса/словари
+PP-OCR (Apache-2.0); полные тексты лицензий и уведомления собраны в
+`THIRD_PARTY_LICENSES.txt`. Zip-архив также содержит `docs/licenses.md` и
+`docs/benchmark.md`, поэтому ссылки из README внутри архива работают.

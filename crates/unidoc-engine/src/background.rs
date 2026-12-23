@@ -14,6 +14,11 @@ use unidoc_pdf::{GraphicKind, GraphicPrimitive};
 
 /// Resolution of the rendered background layer.
 const BACKGROUND_DPI: f64 = 150.0;
+/// Pixel budget for the background canvas: user PDFs can declare huge page
+/// boxes (for example 3 m banners); such pages skip the background layer
+/// instead of allocating gigabytes. Normal A4/A3 pages are far below both caps.
+const MAX_BACKGROUND_SIDE: f64 = 16_384.0;
+const MAX_BACKGROUND_PIXELS: f64 = 25_000_000.0;
 /// Unstroked fills at or above this value in every channel are paper-white
 /// backgrounds and are skipped (they would cover the page with white).
 const WHITE_FILL_CHANNEL: u8 = 0xF5;
@@ -39,8 +44,18 @@ pub fn render_background(
         return None;
     }
     let scale = BACKGROUND_DPI / 72.0;
-    let px_width = ((page_width * scale).round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
-    let px_height = ((page_height * scale).round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
+    let width_px = page_width * scale;
+    let height_px = page_height * scale;
+    if !width_px.is_finite()
+        || !height_px.is_finite()
+        || width_px > MAX_BACKGROUND_SIDE
+        || height_px > MAX_BACKGROUND_SIDE
+        || width_px * height_px > MAX_BACKGROUND_PIXELS
+    {
+        return None;
+    }
+    let px_width = (width_px.round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
+    let px_height = (height_px.round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
     let mut canvas = RgbaImage::from_pixel(px_width, px_height, Rgba([0, 0, 0, 0]));
     let mut drew = false;
 
@@ -326,6 +341,25 @@ mod tests {
             ),
         ];
         assert!(render_background(&white, &[], 200.0, 200.0).is_none());
+    }
+
+    #[test]
+    fn huge_page_skips_background_instead_of_allocating() {
+        let primitives = vec![primitive(
+            GraphicKind::Line,
+            [10.0, 10.0, 100.0, 10.0],
+            "#000000",
+            "",
+            1.0,
+        )];
+        let start = std::time::Instant::now();
+        // 3 m banner page: ~17.7k px side at 150 dpi, >300M RGBA pixels.
+        assert!(render_background(&primitives, &[], 8500.0, 8500.0).is_none());
+        assert!(render_background(&primitives, &[], 8500.0, 300.0).is_none());
+        assert!(render_background(&primitives, &[], 1_000_000.0, 100.0).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // Normal A4 still renders normally.
+        assert!(render_background(&primitives, &[], 595.28, 841.89).is_some());
     }
 
     #[test]

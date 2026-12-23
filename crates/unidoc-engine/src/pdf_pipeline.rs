@@ -6,7 +6,7 @@ use std::path::Path;
 use image::RgbImage;
 use unidoc_layout::blocks::{classify_lines, separate_furniture};
 use unidoc_layout::columns::reading_order;
-use unidoc_layout::lines::lines_from_chars;
+use unidoc_layout::lines::lines_from_chars_in_page;
 use unidoc_layout::ocr_layout::{OcrLayoutContext, RectMap};
 use unidoc_layout::point_in_bbox;
 use unidoc_layout::tables::extract_vector_tables;
@@ -58,55 +58,75 @@ struct OcrPage {
     image_blocks: Vec<Block>,
 }
 
-/// Parse a PDF into a [`Document`].
-///
-/// Each page is routed independently: a page with at least [`OCR_MIN_CHARS`]
-/// non-whitespace characters takes the digital path (vector tables, text
-/// lines/blocks, embedded images, vector background); otherwise it is
-/// rendered and OCR'd, or kept as a single page image when OCR is disabled.
-/// `opts.force_ocr` sends every page through OCR. OCR models are loaded at
-/// most once per document and only when a scanned page is encountered.
-/// Area window (share of the page) of a partial-page figure image.
-const PARTIAL_FIGURE_MIN_AREA_RATIO: f64 = 0.25;
-const PARTIAL_FIGURE_MAX_AREA_RATIO: f64 = 0.75;
-/// A partial-page figure page in a digital document carries only a few stray
-/// characters (usually captions/footers or diagram labels) in the text layer.
-const PARTIAL_FIGURE_MAX_TEXT_CHARS: usize = 16;
+/// A low-text page is treated as a scan when a raster image covers at least
+/// this share of the page and the document is not mostly digital.
+const SCAN_IMAGE_MIN_AREA_RATIO: f64 = 0.5;
+/// Inside a mostly-digital document, only a near-full-page raster is treated
+/// as a scanned insert; partial-page figures with short captions stay digital.
+const SCAN_INSERT_IMAGE_MIN_AREA_RATIO: f64 = 0.75;
+/// Pages with at least this many digital characters (covers, short captions,
+/// signatures) stay on the digital path even with a small raster figure.
+const SPARSE_DIGITAL_MIN_TEXT_CHARS: usize = 16;
 
-/// True when a low-text page in an otherwise digital document is a vector or
-/// raster figure page rather than a scan. Scanned documents (or single-page
-/// scans) keep going through OCR even when the scan image covers only part of
-/// the page.
-fn has_partial_figure_image(image_boxes: &[BBox], page_area: f64) -> bool {
-    if page_area <= 0.0 {
-        return false;
+fn max_image_area_ratio(image_boxes: &[BBox], page_area: f64) -> f64 {
+    if !(page_area.is_finite() && page_area > 0.0) {
+        return 0.0;
     }
-    image_boxes.iter().any(|bbox| {
-        if !bbox.iter().all(|value| value.is_finite()) {
-            return false;
-        }
-        let width = (bbox[2] - bbox[0]).max(0.0);
-        let height = (bbox[3] - bbox[1]).max(0.0);
-        let ratio = width * height / page_area;
-        (PARTIAL_FIGURE_MIN_AREA_RATIO..PARTIAL_FIGURE_MAX_AREA_RATIO).contains(&ratio)
-    })
+    image_boxes
+        .iter()
+        .filter_map(|bbox| {
+            if !bbox.iter().all(|value| value.is_finite()) {
+                return None;
+            }
+            let width = (bbox[2] - bbox[0]).max(0.0);
+            let height = (bbox[3] - bbox[1]).max(0.0);
+            let ratio = width * height / page_area;
+            ratio.is_finite().then_some(ratio)
+        })
+        .fold(0.0, f64::max)
 }
 
-fn is_partial_figure_page(
+/// True when a low-text page actually looks like a scan: it has raster image
+/// content covering a large share of the page, is not carrying meaningful
+/// digital text of its own, and belongs to a scan document (or has a
+/// near-full-page scan image inside an otherwise digital document). Blank,
+/// short-text/cover/caption born-digital pages and vector-only figure pages
+/// never load OCR models.
+fn page_looks_like_scan(
     text_chars: usize,
     image_boxes: &[BBox],
     page_area: f64,
     mostly_digital: bool,
 ) -> bool {
-    mostly_digital
-        && text_chars < PARTIAL_FIGURE_MAX_TEXT_CHARS
-        && has_partial_figure_image(image_boxes, page_area)
+    if text_chars >= OCR_MIN_CHARS
+        || text_chars >= SPARSE_DIGITAL_MIN_TEXT_CHARS
+        || image_boxes.is_empty()
+    {
+        return false;
+    }
+    let ratio = max_image_area_ratio(image_boxes, page_area);
+    if mostly_digital {
+        ratio >= SCAN_INSERT_IMAGE_MIN_AREA_RATIO
+    } else {
+        ratio >= SCAN_IMAGE_MIN_AREA_RATIO
+    }
 }
 
+/// Parse a PDF into a [`Document`].
+///
+/// Each page is routed independently: pages with at least [`OCR_MIN_CHARS`]
+/// non-whitespace characters take the digital path (vector tables, text
+/// lines/blocks, embedded images, vector background). Sparse/blank digital
+/// pages with no scan-like raster content also stay digital and never load
+/// OCR models. Low-text pages that look like scans (large raster image,
+/// especially in an all-scan document) are rendered and OCR'd, or kept as a
+/// single page image when OCR is disabled. `opts.force_ocr` sends every page
+/// through OCR. OCR models are loaded at most once per document and only when
+/// a scanned page is actually encountered.
 pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineError> {
     let pdf = PdfDoc::open(path).map_err(map_pdf_error)?;
     let page_count = pdf.page_count();
-    // Computed lazily only when a low-text page with a partial-page image is
+    // Computed lazily only when a low-text page with a large raster image is
     // encountered, so ordinary digital/scanned documents do not pay a second
     // character-extraction pass.
     let mut mostly_digital: Option<bool> = None;
@@ -121,15 +141,12 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
         } else if text_chars >= OCR_MIN_CHARS {
             false
         } else {
-            // Only a partial-page figure in an already-digital document is
-            // kept on the digital path without decoding its pixels; cropped
-            // or letterboxed scans still go through OCR.
             let page_area = (width * height).max(1.0);
             let image_boxes = pdf.image_boxes(index).map_err(map_pdf_error)?;
-            if text_chars >= PARTIAL_FIGURE_MAX_TEXT_CHARS
-                || !has_partial_figure_image(&image_boxes, page_area)
-            {
-                true
+            if image_boxes.is_empty() || text_chars >= SPARSE_DIGITAL_MIN_TEXT_CHARS {
+                // Blank/short digital page or vector figure page: no raster
+                // scan content, keep it digital without loading OCR models.
+                false
             } else {
                 let mostly = match mostly_digital {
                     Some(value) => value,
@@ -149,7 +166,7 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                         value
                     }
                 };
-                !is_partial_figure_page(text_chars, &image_boxes, page_area, mostly)
+                page_looks_like_scan(text_chars, &image_boxes, page_area, mostly)
             }
         };
         if needs_ocr {
@@ -214,7 +231,7 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
             })
             .cloned()
             .collect();
-        let raw_lines = lines_from_chars(&filtered_chars);
+        let raw_lines = lines_from_chars_in_page(&filtered_chars, width, height);
         let mut image_blocks: Vec<Block> = kept_images.into_iter().map(image_block).collect();
         image_blocks.extend(rendered_blocks);
 
@@ -916,14 +933,23 @@ mod tests {
     }
 
     #[test]
-    fn partial_figure_routing_requires_digital_document_and_low_text() {
+    fn page_routing_detects_scans_but_keeps_sparse_digital_pages() {
         let page_area = 595.28 * 841.89;
         let partial = [[70.0, 120.0, 520.0, 720.0]];
-        assert!(is_partial_figure_page(0, &partial, page_area, true));
-        assert!(!is_partial_figure_page(0, &partial, page_area, false));
-        assert!(!is_partial_figure_page(20, &partial, page_area, true));
         let full_page = [[0.0, 0.0, 595.28, 841.89]];
-        assert!(!is_partial_figure_page(0, &full_page, page_area, true));
+        // No raster content: blank/short/vector pages stay digital.
+        assert!(!page_looks_like_scan(0, &[], page_area, false));
+        assert!(!page_looks_like_scan(1, &[], page_area, false));
+        // A partial raster is a scan in an all-scan/single-page document, but
+        // a figure page inside a mostly-digital report.
+        assert!(page_looks_like_scan(0, &partial, page_area, false));
+        assert!(!page_looks_like_scan(0, &partial, page_area, true));
+        // 16+ digital characters (captions/covers/signatures) stay digital.
+        assert!(!page_looks_like_scan(20, &partial, page_area, false));
+        assert!(!page_looks_like_scan(20, &full_page, page_area, true));
+        // A full-page raster scan is OCR even inside a mostly-digital doc.
+        assert!(page_looks_like_scan(0, &full_page, page_area, false));
+        assert!(page_looks_like_scan(0, &full_page, page_area, true));
     }
 
     #[test]

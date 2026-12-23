@@ -13,14 +13,14 @@ CPU-only (ONNX Runtime 1.31.0), Rust 1.100.1. Бинарник: release-сбор
 | --- | --- | --- |
 | Форматирование | `cargo fmt --all -- --check` | OK |
 | Линтер | `cargo clippy --workspace --all-targets -- -D warnings` | OK, 0 предупреждений |
-| Тесты движка | `cargo test --workspace` (с `ORT_DYLIB_PATH` на `onnxruntime.dll`) | 179 passed, 0 failed |
+| Тесты движка | `cargo test --workspace` (с `ORT_DYLIB_PATH` на `onnxruntime.dll`) | 185 passed, 0 failed |
 | Лицензии/баны | `cargo deny check licenses bans advisories` | `advisories ok, bans ok, licenses ok` |
 | Синтетический корпус | `run_benchmark.py --engines native,unidoc` | 7/7 документов, см. ниже |
 | OCR-корпус UDHR | `run_public_benchmark.py --manifest benchmarks/ocr_corpus.json ... --check --min-f1 0.95 --min-order 0.95 --check-engines unidoc` | exit 0, avg OCR F1 0.9927 / order 0.9875 |
 | Публичный корпус | `run_public_benchmark.py --engines native,unidoc --max-pages 4 --no-warmup` | 7/7 unidoc, 0 ошибок |
 | Гейты `unidoc_gate.py` | `unidoc_gate.py --bin <exe>` | exit 0 |
-| Упаковка | `scripts/package.ps1 -Version 0.1.0 -OrtLibPath <ort lib>` | zip 35 842 549 Б, 14 файлов |
-| Тесты PdfToAll | `pytest -q` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR` | 175 passed, 1 skipped (LibreOffice) |
+| Упаковка | `scripts/package.ps1 -Version 0.1.0 -OrtLibPath <ort lib>` | zip 35 857 646 Б, 17 файлов |
+| Тесты PdfToAll | `pytest -q` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR` | 178 passed, 1 skipped (LibreOffice) |
 
 ## 1. Синтетический корпус (`benchmarks/corpus`, 7 PDF)
 
@@ -35,17 +35,17 @@ python benchmarks\run_benchmark.py --engines native,unidoc `
 
 Сводка: `native` — text F1 0.7143, order 0.5762, table recall 0.6000,
 cell accuracy 0.6000, 0.88 с; `unidoc` — text F1 **0.9940**, order **0.9940**,
-table recall **1.0000**, cell accuracy **0.9875**, 6.67 с (avg 0.953 с).
+table recall **1.0000**, cell accuracy **0.9875**, 7.72 с (avg 1.103 с).
 
 | Документ | Стр. | native, с | native, мс/стр | unidoc, с | unidoc, мс/стр | Text F1 | Order | Table recall | Cell acc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| digital_report | 2 | 0.070 | 35.0 | 0.053 | 26.5 | 1.000 | 1.000 | 1.000 | 1.000 |
-| two_column | 1 | 0.055 | 55.0 | 0.045 | 45.0 | 1.000 | 1.000 | 1.000 | 1.000 |
-| tables | 1 | 0.057 | 57.0 | 0.052 | 52.0 | 1.000 | 1.000 | 1.000 | 1.000 |
-| three_column | 1 | 0.045 | 45.0 | 0.044 | 44.0 | 1.000 | 1.000 | 1.000 | 1.000 |
-| cyrillic_digital | 1 | 0.066 | 66.0 | 0.046 | 46.0 | 1.000 | 1.000 | 1.000 | 1.000 |
-| scan_cyrillic | 1 | 0.354 | 354.0 | 2.984 | 2984.0 | 0.9787 | 0.9787 | 1.000 | 0.9375 |
-| scan_english | 1 | 0.232 | 232.0 | 3.449 | 3449.0 | 0.9792 | 0.9792 | 1.000 | 1.000 |
+| digital_report | 2 | 0.071 | 35.5 | 0.055 | 27.5 | 1.000 | 1.000 | 1.000 | 1.000 |
+| two_column | 1 | 0.055 | 55.0 | 0.048 | 48.0 | 1.000 | 1.000 | 1.000 | 1.000 |
+| tables | 1 | 0.058 | 58.0 | 0.056 | 56.0 | 1.000 | 1.000 | 1.000 | 1.000 |
+| three_column | 1 | 0.045 | 45.0 | 0.043 | 43.0 | 1.000 | 1.000 | 1.000 | 1.000 |
+| cyrillic_digital | 1 | 0.069 | 69.0 | 0.048 | 48.0 | 1.000 | 1.000 | 1.000 | 1.000 |
+| scan_cyrillic | 1 | 0.391 | 391.0 | 3.531 | 3531.0 | 0.9787 | 0.9787 | 1.000 | 0.9375 |
+| scan_english | 1 | 0.186 | 186.0 | 3.943 | 3943.0 | 0.9792 | 0.9792 | 1.000 | 1.000 |
 
 Мс/стр = `seconds * 1000 / число страниц` PDF. Все цифровые PDF
 (`digital_report`, `two_column`, `tables`, `three_column`, `cyrillic_digital`)
@@ -63,18 +63,18 @@ python benchmarks\run_public_benchmark.py --manifest benchmarks\ocr_corpus.json 
   --check --min-f1 0.95 --min-order 0.95 --check-engines unidoc
 ```
 
-Exit code 0, 8/8 документов без ошибок, всего 45.15 с (avg 5.64 с), 29 856
+Exit code 0, 8/8 документов без ошибок, всего 47.97 с (avg 6.00 с), 29 856
 символов. Чистые производные сканы:
 
 | Документ | OCR text F1 | OCR order | Время, с |
 | --- | ---: | ---: | ---: |
-| scan_udhr_en | 1.0000 | 1.0000 | 9.60 |
-| scan_udhr_ru | 0.9805 | 0.9596 | 15.08 |
-| scan_udhr_fr | 1.0000 | 1.0000 | 10.10 |
-| scan_udhr_es | 0.9904 | 0.9904 | 10.04 |
+| scan_udhr_en | 1.0000 | 1.0000 | 12.56 |
+| scan_udhr_ru | 0.9805 | 0.9596 | 15.06 |
+| scan_udhr_fr | 1.0000 | 1.0000 | 8.88 |
+| scan_udhr_es | 0.9904 | 0.9904 | 10.64 |
 
 Средние по 4 сканам: text F1 **0.9927**, order **0.9875** (порог ≥ 0.95).
-Цифровые `un_udhr_*` обработаны за 0.07–0.11 с каждый.
+Цифровые `un_udhr_*` обработаны за 0.18–0.25 с каждый.
 
 ## 3. Публичный корпус (7 реальных PDF, первые 4 стр.)
 
@@ -86,8 +86,8 @@ python benchmarks\run_public_benchmark.py --engines native,unidoc `
   --markdown docs\unidoc_public_benchmark.md --json benchmarks\unidoc_public_results.json
 ```
 
-`unidoc` — 7/7 без ошибок, 16.25 с (avg 2.32 с), 89 591 символ, 2 таблицы,
-8 изображений; `native` — 7/7, 12.61 с (avg 1.80 с), 85 503 символа, 10
+`unidoc` — 7/7 без ошибок, 17.37 с (avg 2.48 с), 89 591 символ, 2 таблицы,
+8 изображений; `native` — 7/7, 12.63 с (avg 1.80 с), 85 503 символа, 10
 таблиц, 29 изображений. `auto` не изменялся и по-прежнему выбирает
 `native`/`docling`/`marker`.
 
@@ -109,9 +109,10 @@ Exit code 0 (все 4 гейта PASS):
 | arXiv BERT, первые 4 стр. | docling | 0.9840 | 0.9744 | 4 | 0 | F1 ≥ 0.98, order ≥ 0.95 |
 | «Условия полетов в арктике 2022», 76 стр. | native | 0.9984 | 0.9981 | 76 | 3 | F1 ≥ 0.99, order ≥ 0.99, 76 стр., 3 табл. |
 
-Если необязательный arctic PDF отсутствует (и не передан явный `--arctic`),
-гейт помечает его `skipped: true` в JSON и не завершается ошибкой; exit 1
-остаётся только для реальных нарушений порогов/ошибок движка.
+Если необязательный arctic PDF по пути по умолчанию отсутствует, гейт
+помечает его `skipped: true` в JSON и не завершается ошибкой. Явно переданный
+`--arctic <несуществующий путь>` — ошибка гейта (FAIL, exit 1) наряду с
+реальными нарушениями порогов.
 
 ## 5. Деградированные сканы, «камера» и рукопись (без гейтов, для отчёта)
 
@@ -119,9 +120,9 @@ Exit code 0 (все 4 гейта PASS):
 
 | Корпус | Документов | Ср. OCR F1 | Ср. OCR order | Время, с |
 | --- | ---: | ---: | ---: | ---: |
-| dirty (наклон/шум/JPEG, UDHR en/ru/fr/es) | 4/4 | 0.1290 | 0.0888 | 26.48 |
-| camera (перспектива/тени, UDHR en/ru/fr/es) | 4/4 | 0.1135 | 0.0992 | 28.24 |
-| handwriting (Gettysburg Address Bliss) | 1/1 | 0.4685 | 0.4336 | 9.20 |
+| dirty (наклон/шум/JPEG, UDHR en/ru/fr/es) | 4/4 | 0.1290 | 0.0888 | 26.80 |
+| camera (перспектива/тени, UDHR en/ru/fr/es) | 4/4 | 0.1135 | 0.0992 | 29.36 |
+| handwriting (Gettysburg Address Bliss) | 1/1 | 0.4685 | 0.4336 | 10.17 |
 
 Гейты на эти корпуса в Phase 1 не ставятся: компактные PP-OCRv5-модели
 предназначены для чистых сканов и на сильной деградации/рукописи пока
@@ -140,11 +141,13 @@ powershell -File scripts\package.ps1 -Version 0.1.0 -OrtLibPath $env:ORT_LIB_PAT
 
 - Архив: `dist/unidoc-engine-0.1.0-windows-x64.zip` (не коммитится, `dist/` в
   `.gitignore`).
-- Размер: **35 842 549 Б** (34.18 MiB), лимит 104 857 600 Б выполнен.
-- SHA-256: `1425835e4d08073f3e8642cf9e8544fc99e781c6b448284b96ab625fd2b13cfc`.
-- 14 записей: `unidoc-engine.exe` (12 195 840 Б), `onnxruntime.dll`
+- Размер: **35 857 646 Б** (34.20 MiB), лимит 104 857 600 Б выполнен.
+- SHA-256: `ec75329ed2bbcb60409db14cffb8be0381b1f2369ce1ab77b1b77915cf9323de`.
+- 17 записей: `unidoc-engine.exe` (12 200 448 Б), `onnxruntime.dll`
   (17 253 176 Б), `onnxruntime_providers_shared.dll` (21 816 Б), `pdfium.dll`
-  (7 380 992 Б), `LICENSE`, `README.md`, `models/manifest.json`,
+  (7 380 992 Б), `LICENSE`, `THIRD_PARTY_LICENSES.txt` (MIT ONNX Runtime,
+  BSD-3-Clause PDFium, Apache-2.0 PP-OCR weights + full license texts),
+  `README.md`, `docs/licenses.md`, `docs/benchmark.md`, `models/manifest.json`,
   `models/README.md` и файлы моделей:
   - `models/det.onnx` — 4 819 576 Б;
   - `models/cls.onnx` — 1 018 508 Б;
@@ -163,10 +166,10 @@ powershell -File scripts\package.ps1 -Version 0.1.0 -OrtLibPath $env:ORT_LIB_PAT
 
 - `unidoc-engine.exe --version` → `unidoc-engine 0.1.0`, exit 0.
 - Цифровой `tests/fixtures/corpus/01_digital_report.pdf --json`: холодный
-  первый запуск 141.0 мс (распаковка/инициализация), далее 43.8–50.7 мс
-  (медиана 49.2 мс), 0 ошибок; пик рабочего множества 20.7 MiB.
+  первый запуск 162.2 мс (распаковка/инициализация), далее 48.9–56.6 мс
+  (медиана 51.5 мс), 0 ошибок; пик рабочего множества 20.9 MiB.
 - Скан `tests/fixtures/corpus/05_scan_cyrillic.pdf --json` (200 dpi, A4):
-  3.15 с, пик рабочего множества **272.0 MiB** (лимит 500 MiB выполнен),
+  3.27 с, пик рабочего множества **271.3 MiB** (лимит 500 MiB выполнен),
   `scanned=true`, текст содержит «Отчёт», извлечена таблица с 4 колонками.
 
 ## 7. Воспроизведение проверок движка

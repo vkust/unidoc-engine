@@ -28,6 +28,18 @@ fn two_column_reading_order_reads_left_then_right() {
 }
 
 #[test]
+fn reading_order_handles_extreme_page_width_without_oom() {
+    let blocks = vec![
+        block("Wide", 50.0, 100.0, 900_000_000.0, 112.0),
+        block("Other", 50.0, 200.0, 500.0, 212.0),
+    ];
+    let start = std::time::Instant::now();
+    let ordered = reading_order(blocks, 1_000_000_000.0);
+    assert_eq!(ordered.len(), 2);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
 fn spanning_heading_and_figure_split_bands() {
     let mut fig = block("", 50.0, 180.0, 540.0, 260.0);
     fig.kind = BlockKind::Image;

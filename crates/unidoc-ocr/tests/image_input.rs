@@ -83,6 +83,46 @@ fn multipage_tiff_and_gif_decode_all_frames() {
 }
 
 #[test]
+fn bilevel_group4_tiff_decodes_to_rgb() {
+    // Group4 (standard office-scanner/fax bilevel TIFF), 13x7 so each row
+    // has padding bits in the last byte that must be ignored.
+    let frames = decode_image_file(&img("bilevel_group4.tiff")).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!((frames[0].rgb.width(), frames[0].rgb.height()), (13, 7));
+    assert!(frames[0].original.is_none());
+    for (x, y) in [(0u32, 0u32), (6, 0), (12, 0), (11, 2), (11, 6)] {
+        assert_eq!(
+            frames[0].rgb.get_pixel(x, y).0,
+            [255, 255, 255],
+            "white at {x},{y}"
+        );
+    }
+    for (x, y) in [(1u32, 1u32), (5, 5), (10, 2), (12, 6)] {
+        assert_eq!(
+            frames[0].rgb.get_pixel(x, y).0,
+            [0, 0, 0],
+            "black at {x},{y}"
+        );
+    }
+}
+
+#[test]
+fn unsupported_tiff_variants_are_clear_errors() {
+    // Group3/Fax3 compression and palette-indexed TIFF are not exposed by
+    // the `tiff` crate; they must fail cleanly (no panic) with a clear
+    // message pointing at the unsupported TIFF variant.
+    for name in ["bilevel_group3.tiff", "palette.tiff"] {
+        let err = decode_image_file(&img(name)).unwrap_err();
+        assert!(matches!(err, OcrError::Image(_)), "{name}: {err}");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("unsupported") || msg.contains("palette"),
+            "{name}: unexpected error: {msg}"
+        );
+    }
+}
+
+#[test]
 fn corrupt_image_is_clear_error() {
     let err = decode_image_file(&img("corrupt.png")).unwrap_err();
     assert!(matches!(err, OcrError::Image(_)));

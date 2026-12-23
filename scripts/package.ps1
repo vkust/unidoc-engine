@@ -10,7 +10,8 @@ The zip contains:
   onnxruntime.dll                       ONNX Runtime 1.31 (loaded lazily on OCR use)
   onnxruntime_providers_shared.dll      ONNX Runtime provider shim
   pdfium.dll                            PDFium (loaded from next to the exe)
-  LICENSE, README.md
+  LICENSE, THIRD_PARTY_LICENSES.txt, README.md
+  docs/licenses.md, docs/benchmark.md
   models/manifest.json, models/README.md and every file listed in the manifest
 
 The script verifies the manifest files (size + SHA-256), prints the zip size
@@ -120,7 +121,12 @@ try {
 
     Copy-Item -LiteralPath $exe -Destination (Join-Path $staging "unidoc-engine.exe")
     Copy-Item -LiteralPath (Join-Path $repo "LICENSE") -Destination $staging
+    Copy-Item -LiteralPath (Join-Path $repo "THIRD_PARTY_LICENSES.txt") -Destination $staging
     Copy-Item -LiteralPath (Join-Path $repo "README.md") -Destination $staging
+    $stageDocs = Join-Path $staging "docs"
+    New-Item -ItemType Directory -Force -Path $stageDocs | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repo "docs\licenses.md") -Destination $stageDocs
+    Copy-Item -LiteralPath (Join-Path $repo "docs\benchmark.md") -Destination $stageDocs
     foreach ($dll in $runtimeDlls) {
         Copy-Item -LiteralPath (Join-Path $OrtLibPath $dll) -Destination $staging
     }
@@ -143,7 +149,8 @@ try {
     )
 
     $required = @(
-        "unidoc-engine.exe", "LICENSE", "README.md",
+        "unidoc-engine.exe", "LICENSE", "THIRD_PARTY_LICENSES.txt", "README.md",
+        "docs/licenses.md", "docs/benchmark.md",
         "onnxruntime.dll", "onnxruntime_providers_shared.dll", "pdfium.dll",
         "models/manifest.json", "models/README.md"
     )

@@ -53,7 +53,9 @@ OpenRAIL и любые другие, не входящие в allowlist. `cargo 
   (Apache-2.0 для PP-OCR); их источник, лицензия и SHA-256 фиксируются в
   `models/manifest.json` и `models/README.md`.
 - В zip-пакет `scripts/package.ps1` входят `onnxruntime.dll` и
-  `onnxruntime_providers_shared.dll` (ONNX Runtime, MIT) и `pdfium.dll`
-  (PDFium, BSD-3-Clause); текст лицензии проекта кладётся в `LICENSE`.
-  Ссылки на исходные проекты и условия зависимостей — в этом файле и
-  `README.md`.
+  `onnxruntime_providers_shared.dll` (ONNX Runtime, MIT), `pdfium.dll`
+  (PDFium, BSD-3-Clause) и веса/словари PP-OCR (Apache-2.0). Текст лицензии
+  проекта кладётся в `LICENSE`; полные тексты сторонних лицензий и
+  уведомления — в `THIRD_PARTY_LICENSES.txt`; также в архив кладутся
+  `docs/licenses.md` и `docs/benchmark.md` (ссылки из README работают после
+  распаковки).

@@ -1,7 +1,10 @@
 //! Decode image files into RGB8 frames for the OCR pipeline.
 //!
 //! Supported formats: PNG, JPEG, WebP, BMP, GIF (all frames) and TIFF
-//! (all IFDs via the `tiff` crate). Decoding never panics on bad input:
+//! (all IFDs via the `tiff` crate: 8/16-bit RGB/RGBA/Gray/GrayA, 1-bit
+//! bilevel Group4/PackBits/LZW and packed Gray 2..=7 bits). Group3/Fax3
+//! compression and palette-indexed TIFF are rejected by the `tiff` crate with
+//! a clear unsupported format error. Decoding never panics on bad input:
 //! every failure becomes `OcrError::Image`.
 //!
 //! Rules:
@@ -148,9 +151,15 @@ fn decode_tiff(bytes: &[u8]) -> Result<Vec<DecodedFrame>, String> {
         let (width, height) = decoder
             .dimensions()
             .map_err(|err| format!("invalid TIFF frame ({err})"))?;
-        let color = decoder
-            .colortype()
-            .map_err(|err| format!("invalid TIFF frame ({err})"))?;
+        let color = match decoder.colortype() {
+            Ok(color) => color,
+            Err(tiff::TiffError::UnsupportedError(err)) => {
+                return Err(format!(
+                    "unsupported TIFF pixel format ({err}); convert palette-indexed or other unsupported TIFF variants to RGB or grayscale"
+                ));
+            }
+            Err(err) => return Err(format!("invalid TIFF frame ({err})")),
+        };
         let data = decoder
             .read_image()
             .map_err(|err| format!("invalid TIFF frame ({err})"))?;
@@ -275,7 +284,56 @@ fn graya_from_bytes(data: Vec<u8>, pixels: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Convert one decoded TIFF frame (8/16-bit RGB, RGBA, Gray or GrayA) to RGB8.
+/// Expand packed grayscale samples (`Gray(1)` bilevel / Gray(2..=7)) from
+/// the TIFF crate's row-padded bit buffer into RGB8 (0..=255 scaled).
+fn gray_bits_from_bytes(
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    bits: u8,
+) -> Result<Vec<u8>, String> {
+    if bits == 0 || bits > 8 {
+        return Err(format!("unsupported packed grayscale TIFF depth {bits}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let pixels = w
+        .checked_mul(h)
+        .ok_or_else(|| "TIFF dimensions are too large".to_string())?;
+    let row_bytes = w
+        .checked_mul(bits as usize)
+        .ok_or_else(|| "TIFF dimensions are too large".to_string())?
+        .div_ceil(8);
+    let expected = row_bytes
+        .checked_mul(h)
+        .ok_or_else(|| "TIFF dimensions are too large".to_string())?;
+    if data.len() != expected {
+        return Err(format!(
+            "packed grayscale TIFF buffer has unexpected size: expected {expected}, got {}",
+            data.len()
+        ));
+    }
+    let max = (1u32 << bits) - 1;
+    let mut out = Vec::with_capacity(pixels.saturating_mul(3));
+    for y in 0..h {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..w {
+            let bit_pos = x * bits as usize;
+            let mut value = 0u32;
+            for bit in 0..bits as usize {
+                let pos = bit_pos + bit;
+                let bit_value = (row[pos / 8] >> (7 - (pos % 8))) & 1;
+                value = (value << 1) | u32::from(bit_value);
+            }
+            let gray = ((value * 255 + max / 2) / max) as u8;
+            out.extend_from_slice(&[gray, gray, gray]);
+        }
+    }
+    Ok(out)
+}
+
+/// Convert one decoded TIFF frame (1/2/4/7-bit packed or 8/16-bit RGB, RGBA,
+/// Gray or GrayA) to RGB8.
 fn tiff_to_rgb(
     color: ColorType,
     data: DecodingResult,
@@ -288,6 +346,9 @@ fn tiff_to_rgb(
         (ColorType::RGBA(8), DecodingResult::U8(v)) => flatten_rgba_bytes(&v, pixels)?,
         (ColorType::Gray(8), DecodingResult::U8(v)) => gray_from_bytes(v, pixels)?,
         (ColorType::GrayA(8), DecodingResult::U8(v)) => graya_from_bytes(v, pixels)?,
+        (ColorType::Gray(bits), DecodingResult::U8(v)) if bits > 0 && bits < 8 => {
+            gray_bits_from_bytes(v, width, height, bits)?
+        }
         (ColorType::RGB(16), DecodingResult::U16(v)) => {
             rgb_from_bytes(v.into_iter().map(high_byte).collect(), pixels)?
         }

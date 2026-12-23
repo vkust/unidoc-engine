@@ -87,6 +87,19 @@ def make_partial_scan() -> None:
     pdf.save()
 
 
+def make_sparse_digital_report() -> None:
+    path = FIXTURES / "sparse_digital_report.pdf"
+    pdf = canvas.Canvas(str(path), pagesize=(PAGE_W, PAGE_H))
+    pdf.setFont("Helvetica", 12)
+    pdf.drawString(60, PAGE_H - 80, "Digital report page one with plenty of body text for the digital path.")
+    pdf.showPage()
+    # Blank page in the middle of a born-digital report.
+    pdf.showPage()
+    pdf.drawString(60, PAGE_H - 80, "Approved by: A. Clerk")
+    pdf.showPage()
+    pdf.save()
+
+
 def make_digital_with_partial_figure() -> None:
     path = FIXTURES / "digital_with_partial_figure.pdf"
     pdf = canvas.Canvas(str(path), pagesize=(PAGE_W, PAGE_H))
@@ -103,6 +116,10 @@ def make_digital_with_partial_figure() -> None:
         preserveAspectRatio=False,
         mask=None,
     )
+    # Short digital caption (16-39 chars) below the partial figure: must stay
+    # digital and keep the caption text.
+    pdf.setFont("Helvetica", 12)
+    pdf.drawString(100, 110, "Figure 1. Partial schematic")
     pdf.showPage()
     pdf.save()
 
@@ -113,8 +130,9 @@ def main() -> None:
     make_full_page_image_text()
     make_partial_scan()
     make_digital_with_partial_figure()
+    make_sparse_digital_report()
     print(
-        "wrote full_page_image_text.pdf, partial_scan.pdf, digital_with_partial_figure.pdf"
+        "wrote full_page_image_text.pdf, partial_scan.pdf, digital_with_partial_figure.pdf, sparse_digital_report.pdf"
     )
 
 

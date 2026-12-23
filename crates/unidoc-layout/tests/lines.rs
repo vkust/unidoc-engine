@@ -1,4 +1,6 @@
-use unidoc_layout::lines::{clean_font_name, is_bold_font, is_italic_font, lines_from_chars};
+use unidoc_layout::lines::{
+    clean_font_name, is_bold_font, is_italic_font, lines_from_chars, lines_from_chars_in_page,
+};
 use unidoc_pdf::PdfChar;
 
 fn ch(text: &str, x: f64, top: f64, size: f64, font: &str) -> PdfChar {
@@ -290,6 +292,45 @@ fn justified_word_gaps_are_not_column_gutters() {
     assert_eq!(lines.len(), 6, "{lines:?}");
     let expected = format!("{} {}", "a".repeat(21), "a".repeat(31));
     assert_eq!(lines[0].text, expected);
+}
+
+#[test]
+fn bounded_line_building_drops_offpage_glyphs_and_caps_huge_extents() {
+    use std::time::{Duration, Instant};
+
+    // Unclamped PDFium coordinates far outside A4 must not enter rows or
+    // grow the coverage profile.
+    let mut chars = vec![
+        ch("O", 50.0, 100.0, 10.0, "Helvetica"),
+        ch("K", 55.0, 100.0, 10.0, "Helvetica"),
+    ];
+    let mut far = ch("X", 2_000_000.0, 100.0, 10.0, "Helvetica");
+    far.bbox = [2_000_000.0, 100.0, 2_000_005.0, 110.0];
+    chars.push(far);
+    let mut insane = ch("Y", 1_000_000_000.0, 100.0, 10.0, "Helvetica");
+    insane.bbox = [1_000_000_000.0, 100.0, 1_000_000_005.0, 110.0];
+    chars.push(insane);
+    let start = Instant::now();
+    let lines = lines_from_chars_in_page(&chars, 595.28, 841.89);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "OK");
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    // A page with huge declared width and glyphs at opposite extremes uses a
+    // scaled, capped coverage profile instead of one bin per point.
+    let mut huge = Vec::new();
+    for row in 0..8 {
+        let top = 100.0 + row as f64 * 20.0;
+        for (text, x) in [("A", 50.0), ("B", 10_000_000.0)] {
+            let mut glyph = ch(text, x, top, 10.0, "Helvetica");
+            glyph.bbox = [x, top, x + 5.0, top + 10.0];
+            huge.push(glyph);
+        }
+    }
+    let start = Instant::now();
+    let huge_lines = lines_from_chars_in_page(&huge, 10_000_100.0, 1000.0);
+    assert!(!huge_lines.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 #[test]

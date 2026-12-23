@@ -69,6 +69,24 @@ def make_styles_fixture() -> tuple[Image.Image, dict[str, object]]:
     return img, meta
 
 
+def make_tiff_fixtures() -> None:
+    """Bilevel fax-style TIFFs (Group4/Group3) and a palette-indexed TIFF."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    # 13x7 is deliberately not byte-aligned: the last 3 bits of each row are
+    # padding that the decoder must ignore. 1 = white, 0 = black.
+    image = Image.new("1", (13, 7), 1)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle([1, 1, 5, 5], fill=0)
+    draw.point((10, 2), fill=0)
+    draw.point((12, 6), fill=0)
+    for compression in ("group4", "group3"):
+        image.save(OUT / f"bilevel_{compression}.tiff", format="TIFF", compression=compression)
+    palette = Image.new("P", (8, 4))
+    palette.putpalette([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0] + [0] * (768 - 12))
+    palette.putdata([0, 1, 2, 3, 3, 2, 1, 0, 0, 1, 2, 3, 0, 1, 2, 3, 2, 2, 1, 1, 0, 0, 3, 3, 1, 1, 1, 1, 2, 2, 2, 2])
+    palette.save(OUT / "palette.tiff", format="TIFF", compression="raw")
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
@@ -116,6 +134,12 @@ def main() -> None:
         duration=100,
         loop=0,
     )
+
+    # Bilevel Group4/Group3 fax TIFFs and a palette-indexed TIFF.
+    make_tiff_fixtures()
+    for name in ("bilevel_group4.tiff", "bilevel_group3.tiff", "palette.tiff"):
+        path = OUT / name
+        written.append(f"{name} ({path.stat().st_size} bytes)")
 
     # WebP 30x20 (only if Pillow was built with WebP support).
     if features.check("webp"):
