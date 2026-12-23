@@ -9,6 +9,7 @@
 use unidoc_model::BBox;
 
 pub mod blocks;
+pub mod columns;
 pub mod lines;
 pub mod tables;
 
