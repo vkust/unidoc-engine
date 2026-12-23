@@ -1120,6 +1120,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
+name = "unidoc-layout"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "unidoc-model",
+ "unidoc-pdf",
+]
+
+[[package]]
 name = "unidoc-model"
 version = "0.1.0"
 dependencies = [

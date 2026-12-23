@@ -1,0 +1,11 @@
+[package]
+name = "unidoc-layout"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "UniDoc layout: characters to styled text lines, runs and markers"
+
+[dependencies]
+unidoc-model = { path = "../unidoc-model" }
+unidoc-pdf = { path = "../unidoc-pdf" }
+image = { version = "0.25", default-features = false, features = ["png"] }
