@@ -10,6 +10,7 @@ are committed so Rust tests never need Pillow:
 
 from __future__ import annotations
 
+import io
 import json
 import random
 from pathlib import Path
@@ -67,6 +68,75 @@ def make_styles_fixture() -> tuple[Image.Image, dict[str, object]]:
         meta[key] = [int(v) for v in draw.textbbox(xy, text, font=font)]
     meta["blue_color"] = "#1D6FB6"
     return img, meta
+
+
+def make_ocr_preprocess_fixtures() -> dict[str, Image.Image]:
+    """Deterministic scan fixtures for `unidoc_ocr::preprocess`.
+
+    * `ocr_upright.png`: clean upright three-line page (no-op control);
+    * `ocr_lowdpi.png`: the same lines at 11 px font (line height < 20 px);
+    * `ocr_skew_shadow.png`: lines rotated 4 degrees with a diagonal
+      illumination gradient and deterministic JPEG noise.
+    """
+    black = (0, 0, 0)
+    white = (255, 255, 255)
+    lines = ["Annual Report", "Invoice 5828", "Total 1,234.56"]
+
+    upright = Image.new("RGB", (900, 420), white)
+    draw = ImageDraw.Draw(upright)
+    font = _style_font(False, False, 42)
+    for text, y in zip(lines, (80, 190, 300)):
+        draw.text((70, y), text, font=font, fill=black)
+
+    lowdpi = Image.new("RGB", (520, 180), white)
+    draw = ImageDraw.Draw(lowdpi)
+    small = _style_font(False, False, 11)
+    for text, y in zip(lines, (30, 62, 94)):
+        draw.text((24, y), text, font=small, fill=black)
+
+    page = Image.new("RGB", (1000, 520), white)
+    draw = ImageDraw.Draw(page)
+    font = _style_font(False, False, 44)
+    for text, y in zip(lines, (110, 230, 350)):
+        draw.text((110, y), text, font=font, fill=black)
+    # PIL rotates counter-clockwise for positive angles; expand keeps the
+    # full rotated content visible so the original is bigger than the page.
+    rotated = page.rotate(4.0, resample=Image.BICUBIC, expand=True, fillcolor=white)
+    width, height = rotated.size
+    pixels = rotated.load()
+    for y in range(height):
+        fy = 1.0 - 0.18 * (y / max(1, height - 1))
+        for x in range(width):
+            fx = 1.0 - 0.30 * (x / max(1, width - 1))
+            r, g, b = pixels[x, y]
+            shade = fx * fy
+            pixels[x, y] = (int(r * shade), int(g * shade), int(b * shade))
+    rng = random.Random(0x0C0FFEE)
+    noise = Image.new("L", (width, height))
+    noise.putdata([rng.randint(-10, 10) for _ in range(width * height)])
+    noisy = Image.new("RGB", (width, height))
+    source_px = rotated.load()
+    noise_px = noise.load()
+    noisy_px = noisy.load()
+    for y in range(height):
+        for x in range(width):
+            delta = noise_px[x, y]
+            r, g, b = source_px[x, y]
+            noisy_px[x, y] = (
+                max(0, min(255, r + delta)),
+                max(0, min(255, g + delta)),
+                max(0, min(255, b + delta)),
+            )
+    buffer = io.BytesIO()
+    noisy.save(buffer, format="JPEG", quality=60)
+    buffer.seek(0)
+    skewed = Image.open(buffer).convert("RGB")
+
+    return {
+        "ocr_upright.png": upright,
+        "ocr_lowdpi.png": lowdpi,
+        "ocr_skew_shadow.png": skewed,
+    }
 
 
 def make_tiff_fixtures() -> None:
@@ -156,6 +226,11 @@ def main() -> None:
     styles_json = OUT / "styles.json"
     styles_json.write_text(json.dumps(styles_meta, indent=2) + "\n", encoding="utf-8")
     written.append(f"styles.json ({styles_json.stat().st_size} bytes)")
+
+    # Scan preprocessing fixtures: clean upright control, low-DPI text and a
+    # skewed/shadowed/noisy page.
+    for name, image in make_ocr_preprocess_fixtures().items():
+        save(name, image, format="PNG")
 
     # Ten deterministic pseudo-random bytes: not a valid image of any format.
     rng = random.Random(0x554E4944)  # "UNID"

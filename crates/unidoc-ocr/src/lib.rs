@@ -16,11 +16,13 @@ mod detect;
 mod image_input;
 mod models;
 mod ocr;
+mod preprocess;
 mod recognize;
 
 pub use image_input::{decode_image_file, DecodedFrame, OriginalBytes};
 pub use models::{resolve_models_dir, ModelManifest, ModelSpec};
-pub use ocr::{OcrEngine, OcrLine};
+pub use ocr::{OcrEngine, OcrLine, OcrOptions};
+pub use preprocess::{preprocess_scan, ImageTransform, PreprocessResult};
 pub use recognize::ctc_decode;
 
 /// Errors returned by the OCR crate.

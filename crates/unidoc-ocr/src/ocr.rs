@@ -16,6 +16,7 @@ use unidoc_model::BBox;
 use crate::classify::Classifier;
 use crate::detect::{DetBox, Detector};
 use crate::models::{load_and_verify, read_dict_lines};
+use crate::preprocess::{preprocess_scan, ImageTransform};
 use crate::recognize::{is_cyrillic_char, Recognizer};
 use crate::OcrError;
 
@@ -41,11 +42,28 @@ pub struct OcrLine {
     /// Quadrilateral corners in input pixels, clockwise from top-left of the
     /// upright (de-rotated) text line.
     pub quad: [[f64; 2]; 4],
-    /// Page rotation in degrees (0/90/180/270 clockwise) applied to make the
-    /// text horizontal for recognition.
+    /// Page rotation in degrees clockwise, relative to the original input
+    /// orientation, applied to make the text horizontal for recognition
+    /// (0/90/180/270 plus any preprocessing deskew angle).
     pub angle: f32,
     /// Mean CTC confidence in `[0, 1]`.
     pub confidence: f32,
+}
+
+/// Options controlling one OCR pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcrOptions {
+    /// Run scan preprocessing (shadow normalization, light denoise, deskew,
+    /// low-resolution upscaling) before detection. Default `true`.
+    pub preprocessing: bool,
+}
+
+impl Default for OcrOptions {
+    fn default() -> Self {
+        Self {
+            preprocessing: true,
+        }
+    }
 }
 
 /// Loaded PP-OCR engine (detector, classifier and recognizers).
@@ -208,7 +226,45 @@ impl OcrEngine {
     /// rotated scans and photos are handled; returned boxes and quads are in
     /// pixels of `image` (top-left origin). Blank or punctuation-only results
     /// are dropped; an image without text yields an empty vector.
+    ///
+    /// Uses default [`OcrOptions`] (scan preprocessing enabled); see
+    /// [`Self::lines_with_options`] to disable preprocessing.
     pub fn lines(&self, image: &RgbImage) -> Result<Vec<OcrLine>, OcrError> {
+        self.lines_with_options(image, &OcrOptions::default())
+    }
+
+    /// Recognize all text lines in an RGB8 image with explicit options.
+    ///
+    /// With `options.preprocessing == true` the image first goes through
+    /// [`crate::preprocess_scan`]; detection and recognition run on the
+    /// processed image and every returned `bbox`/`quad` is mapped back to
+    /// pixels of `image`, with `angle` reported relative to the original
+    /// orientation. The input image is never mutated (callers keep it for
+    /// style extraction). With preprocessing disabled the raw image is
+    /// recognized directly.
+    pub fn lines_with_options(
+        &self,
+        image: &RgbImage,
+        options: &OcrOptions,
+    ) -> Result<Vec<OcrLine>, OcrError> {
+        let (orig_w, orig_h) = image.dimensions();
+        if orig_w == 0 || orig_h == 0 {
+            return Ok(Vec::new());
+        }
+        if options.preprocessing {
+            let prepared = preprocess_scan(image);
+            self.recognize_lines(&prepared.image, &prepared.to_original)
+        } else {
+            let identity = ImageTransform::identity(orig_w, orig_h);
+            self.recognize_lines(image, &identity)
+        }
+    }
+
+    fn recognize_lines(
+        &self,
+        image: &RgbImage,
+        to_original: &ImageTransform,
+    ) -> Result<Vec<OcrLine>, OcrError> {
         let (orig_w, orig_h) = image.dimensions();
         if orig_w == 0 || orig_h == 0 {
             return Ok(Vec::new());
@@ -324,6 +380,9 @@ impl OcrEngine {
                 [x0 as f64, y1 as f64],
             ];
             let quad = quad_u.map(|[u, v]| map_to_input(u, v, rot, ow, oh));
+            // Map from processed-image pixels back to the original input
+            // image (identity on the clean no-op preprocessing path).
+            let quad = to_original.map_quad(quad);
             let mut bx0 = f64::INFINITY;
             let mut by0 = f64::INFINITY;
             let mut bx1 = f64::NEG_INFINITY;
@@ -338,7 +397,7 @@ impl OcrEngine {
                 text,
                 bbox: [bx0, by0, bx1, by1],
                 quad,
-                angle: rot as f32,
+                angle: to_original.map_angle(rot as f32),
                 confidence,
             });
         }
