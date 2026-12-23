@@ -5,9 +5,9 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, RgbImage};
-use unidoc_layout::ocr_layout::{ocr_blocks, OcrLayoutContext, OcrLineInput};
+use unidoc_layout::ocr_layout::{ocr_blocks, ocr_text_lines, OcrLayoutContext, OcrLineInput};
 use unidoc_layout::ocr_tables::detect_raster_tables;
-use unidoc_model::{Block, ImageAsset};
+use unidoc_model::{Block, ImageAsset, TextLine};
 use unidoc_ocr::OcrLine;
 
 use crate::EngineError;
@@ -24,6 +24,22 @@ pub(crate) fn ocr_layout_blocks(
     let remaining = unconsumed_lines(inputs, &used);
     blocks.extend(ocr_blocks(&remaining, ctx));
     blocks
+}
+
+/// Split OCR-recognized lines of a PDF page into raster table blocks (whose
+/// lines are consumed) and styled text lines, without grouping the lines into
+/// blocks yet. The PDF pipeline separates running headers/footers across OCR
+/// pages before classifying the remaining lines.
+pub(crate) fn ocr_page_content(
+    image: &RgbImage,
+    recognized: Vec<OcrLine>,
+    ctx: &OcrLayoutContext<'_>,
+) -> (Vec<TextLine>, Vec<Block>) {
+    let inputs: Vec<OcrLineInput> = recognized.into_iter().map(ocr_line_input).collect();
+    let (tables, used) = detect_raster_tables(image, &inputs, ctx);
+    let remaining = unconsumed_lines(inputs, &used);
+    let lines = ocr_text_lines(&remaining, ctx);
+    (lines, tables)
 }
 
 /// True when any block carries non-whitespace text or a table with a

@@ -12,10 +12,10 @@ use unidoc_layout::point_in_bbox;
 use unidoc_layout::tables::extract_vector_tables;
 use unidoc_model::{BBox, Block, BlockKind, Document, ImageAsset, Page, TextLine};
 use unidoc_ocr::{resolve_models_dir, OcrEngine};
-use unidoc_pdf::{ExtractedImage, PdfChar, PdfDoc, PdfError};
+use unidoc_pdf::{ExtractedImage, GraphicKind, GraphicPrimitive, PdfChar, PdfDoc, PdfError};
 
 use crate::background::render_background;
-use crate::ocr_support::{has_text_content, ocr_layout_blocks, rgb_image_asset};
+use crate::ocr_support::{has_text_content, ocr_page_content, rgb_image_asset};
 use crate::{EngineError, ParseOptions, OCR_MIN_CHARS};
 
 /// Maximum long side of the page bitmap rendered for OCR or page-image
@@ -36,12 +36,26 @@ struct DigitalPage {
     raw_lines: Vec<TextLine>,
     tables: Vec<Block>,
     image_blocks: Vec<Block>,
+    /// Raster figures and rendered vector figure regions. Text blocks whose
+    /// centres fall inside their expanded box are figure labels, not body text.
+    figure_boxes: Vec<BBox>,
     background: Option<ImageAsset>,
 }
 
 enum PageWork {
     Digital(DigitalPage),
     Ocr { width: f64, height: f64 },
+}
+
+/// OCR output of one scanned page before cross-page furniture removal and
+/// block grouping.
+struct OcrPage {
+    width: f64,
+    height: f64,
+    /// Styled OCR text lines (outside raster tables).
+    lines: Vec<TextLine>,
+    tables: Vec<Block>,
+    image_blocks: Vec<Block>,
 }
 
 /// Parse a PDF into a [`Document`].
@@ -61,27 +75,64 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
         let (width, height) = pdf.page_size(index).map_err(map_pdf_error)?;
         let chars = pdf.chars(index).map_err(map_pdf_error)?;
         let text_chars = non_ws_chars(&chars);
-        let needs_ocr = opts.force_ocr || text_chars < OCR_MIN_CHARS;
+        let needs_ocr = if opts.force_ocr || text_chars >= OCR_MIN_CHARS {
+            opts.force_ocr
+        } else {
+            // A page with only a partial-page image (a diagram or figure with
+            // a few labels) is a digital figure page, not a scan: keep it on
+            // the digital path so the figure becomes an image block instead
+            // of OCR-ing its internal labels. A scan covers most of the page.
+            let page_area = (width * height).max(1.0);
+            let images = pdf.images(index).map_err(map_pdf_error)?;
+            let partial_figure = images.iter().any(|image| {
+                let [x0, top, x1, bottom] = image.bbox;
+                [x0, top, x1, bottom].iter().all(|value| value.is_finite()) && {
+                    let area = (x1 - x0).max(0.0) * (bottom - top).max(0.0);
+                    area >= 0.25 * page_area && area < 0.75 * page_area
+                }
+            });
+            !partial_figure
+        };
         if needs_ocr {
             works.push(PageWork::Ocr { width, height });
             continue;
         }
 
         let graphics = pdf.graphics(index).map_err(map_pdf_error)?;
-        let tables = extract_vector_tables(&graphics, &chars, width, height);
-        let table_boxes: Vec<BBox> = tables.iter().map(|block| block.bbox).collect();
-        let filtered_chars: Vec<PdfChar> = chars
-            .into_iter()
-            .filter(|ch| !char_inside_tables(ch, &table_boxes))
-            .collect();
-        let raw_lines = lines_from_chars(&filtered_chars);
-
+        let mut tables = extract_vector_tables(&graphics, &chars, width, height);
         let extracted_images = pdf.images(index).map_err(map_pdf_error)?;
         let image_bboxes: Vec<BBox> = extracted_images
             .iter()
             .map(|image| image.bbox)
             .filter(|bbox| bbox.iter().all(|value| value.is_finite()))
             .collect();
+        tables.retain(|table| !table_inside_boxes(table.bbox, &image_bboxes));
+        let table_boxes: Vec<BBox> = tables.iter().map(|block| block.bbox).collect();
+        let graphic_regions = vector_graphic_regions(
+            &graphics,
+            &chars,
+            &table_boxes,
+            &image_bboxes,
+            width,
+            height,
+        );
+        // A large diagram can be split into two adjacent clusters (BERT
+        // Figure 1); merge them so labels in the gap are also part of the
+        // figure and do not contaminate column-gutter detection.
+        let merged_regions = merge_figure_regions(&graphic_regions);
+        // Vector grids drawn inside a figure are diagram boxes, not tables.
+        tables.retain(|table| !table_inside_boxes(table.bbox, &merged_regions));
+        let table_boxes: Vec<BBox> = tables.iter().map(|block| block.bbox).collect();
+        let mut figure_boxes = image_bboxes.clone();
+        figure_boxes.extend(merged_regions.iter().copied());
+        let filtered_chars: Vec<PdfChar> = chars
+            .iter()
+            .filter(|ch| {
+                !char_inside_tables(ch, &table_boxes) && !char_inside_regions(ch, &figure_boxes)
+            })
+            .cloned()
+            .collect();
+        let raw_lines = lines_from_chars(&filtered_chars);
         let page_area = (width * height).max(1.0);
         let mut image_blocks = Vec::new();
         for image in extracted_images {
@@ -89,11 +140,24 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                 image_blocks.push(image_block(image));
             }
         }
+        // Vector figures (charts, diagrams) are rendered to PNG blocks and
+        // their labels were removed from the text lines above.
+        for region in &merged_regions {
+            if let Ok(rendered) = pdf.render_region(index, *region, 150.0) {
+                if let Ok(asset) = rgb_image_asset(&rendered) {
+                    let mut block = Block::new(BlockKind::Image, *region);
+                    block.image = Some(asset);
+                    image_blocks.push(block);
+                }
+            }
+        }
 
         let background = if graphics.is_empty() {
             None
         } else {
-            render_background(&graphics, &image_bboxes, width, height)
+            let mut skipped_boxes = image_bboxes;
+            skipped_boxes.extend(graphic_regions.iter().copied());
+            render_background(&graphics, &skipped_boxes, width, height)
         };
 
         works.push(PageWork::Digital(DigitalPage {
@@ -102,12 +166,13 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
             raw_lines,
             tables,
             image_blocks,
+            figure_boxes,
             background,
         }));
     }
 
     // Running headers/footers and page numbers are identified across all
-    // digital pages together; OCR pages are not part of this comparison.
+    // digital pages together (and separately across all OCR pages).
     let mut raw_pages_lines: Vec<Vec<TextLine>> = Vec::new();
     let mut digital_heights: Vec<f64> = Vec::new();
     for work in &mut works {
@@ -122,10 +187,33 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
         separate_furniture(raw_pages_lines, &digital_heights)
     };
 
+    // OCR pages are recognized first so repeated running headers/footers and
+    // page numbers can be separated across the OCR pages before their
+    // remaining lines are grouped into logical blocks.
     let mut ocr_engine: Option<OcrEngine> = None;
+    let mut ocr_pages: Vec<OcrPage> = Vec::new();
+    let mut ocr_raw_lines: Vec<Vec<TextLine>> = Vec::new();
+    let mut ocr_heights: Vec<f64> = Vec::new();
+    for (index, work) in works.iter().enumerate() {
+        if let PageWork::Ocr { width, height } = work {
+            let mut page = parse_ocr_page(&pdf, index, *width, *height, opts, &mut ocr_engine)?;
+            ocr_raw_lines.push(std::mem::take(&mut page.lines));
+            ocr_heights.push(page.height);
+            ocr_pages.push(page);
+        }
+    }
+    let (ocr_cleaned_lines, ocr_furniture_blocks) = if ocr_raw_lines.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        separate_furniture(ocr_raw_lines, &ocr_heights)
+    };
+
     let mut pages: Vec<Page> = Vec::with_capacity(page_count);
     let mut scanned = false;
     let mut digital_index = 0usize;
+    let mut ocr_pages_iter = ocr_pages.into_iter();
+    let mut ocr_cleaned_iter = ocr_cleaned_lines.into_iter();
+    let mut ocr_furniture_iter = ocr_furniture_blocks.into_iter();
 
     for (index, work) in works.into_iter().enumerate() {
         match work {
@@ -141,6 +229,7 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                 digital_index += 1;
 
                 let mut blocks = classify_lines(&lines, digital.width, digital.height);
+                blocks.retain(|block| keep_block_outside_figures(block, &digital.figure_boxes));
                 blocks.extend(digital.tables);
                 blocks.extend(digital.image_blocks);
                 let blocks = reading_order(blocks, digital.width);
@@ -153,10 +242,25 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                     background: digital.background,
                 });
             }
-            PageWork::Ocr { width, height } => {
+            PageWork::Ocr { .. } => {
                 scanned = true;
-                let page = parse_ocr_page(&pdf, index, width, height, opts, &mut ocr_engine)?;
-                pages.push(page);
+                let ocr = ocr_pages_iter
+                    .next()
+                    .expect("OCR pages are collected in page order");
+                let lines = ocr_cleaned_iter.next().unwrap_or_default();
+                let furniture = ocr_furniture_iter.next().unwrap_or_default();
+                let mut blocks = classify_lines(&lines, ocr.width, ocr.height);
+                blocks.extend(ocr.tables);
+                blocks.extend(ocr.image_blocks);
+                let blocks = reading_order(blocks, ocr.width);
+                pages.push(Page {
+                    number: index + 1,
+                    width: ocr.width,
+                    height: ocr.height,
+                    blocks,
+                    furniture,
+                    background: None,
+                });
             }
         }
     }
@@ -175,19 +279,18 @@ fn parse_ocr_page(
     height: f64,
     opts: &ParseOptions,
     ocr_engine: &mut Option<OcrEngine>,
-) -> Result<Page, EngineError> {
+) -> Result<OcrPage, EngineError> {
     let dpi = effective_ocr_dpi(width, height, opts.ocr_dpi);
     let rendered = pdf.render(index, dpi).map_err(map_pdf_error)?;
 
     if !opts.ocr_enabled {
         let block = page_image_block(&rendered, width, height)?;
-        return Ok(Page {
-            number: index + 1,
+        return Ok(OcrPage {
             width,
             height,
-            blocks: vec![block],
-            furniture: Vec::new(),
-            background: None,
+            lines: Vec::new(),
+            tables: Vec::new(),
+            image_blocks: vec![block],
         });
     }
 
@@ -216,21 +319,25 @@ fn parse_ocr_page(
         page_height: height,
         map,
     };
-    let blocks = ocr_layout_blocks(&rendered, recognized, &ctx);
+    let (lines, mut tables) = ocr_page_content(&rendered, recognized, &ctx);
 
-    let blocks = if has_text_content(&blocks) {
-        reading_order(blocks, width)
-    } else {
-        vec![page_image_block(&rendered, width, height)?]
-    };
+    if lines.is_empty() && !has_text_content(&tables) {
+        tables.clear();
+        return Ok(OcrPage {
+            width,
+            height,
+            lines: Vec::new(),
+            tables,
+            image_blocks: vec![page_image_block(&rendered, width, height)?],
+        });
+    }
 
-    Ok(Page {
-        number: index + 1,
+    Ok(OcrPage {
         width,
         height,
-        blocks,
-        furniture: Vec::new(),
-        background: None,
+        lines,
+        tables,
+        image_blocks: Vec::new(),
     })
 }
 
@@ -258,6 +365,302 @@ fn char_inside_tables(ch: &PdfChar, table_boxes: &[BBox]) -> bool {
     table_boxes
         .iter()
         .any(|bbox| point_in_bbox(bbox, cx, cy, TABLE_BBOX_PAD))
+}
+
+/// Proximity used to merge vector primitives into one figure cluster.
+const VECTOR_PAD: f64 = 24.0;
+/// Minimum primitive count of a figure cluster.
+const VECTOR_MIN_OBJECTS: usize = 5;
+/// Minimum cluster width/height (PDF points) of a figure.
+const VECTOR_MIN_WIDTH: f64 = 24.0;
+const VECTOR_MIN_HEIGHT: f64 = 12.0;
+
+fn center_inside(bbox: BBox, x: f64, y: f64) -> bool {
+    x >= bbox[0] && x <= bbox[2] && y >= bbox[1] && y <= bbox[3]
+}
+
+fn char_inside_regions(ch: &PdfChar, regions: &[BBox]) -> bool {
+    if regions.is_empty() {
+        return false;
+    }
+    let cx = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+    let cy = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+    regions.iter().any(|bbox| center_inside(*bbox, cx, cy))
+}
+
+fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let byte = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+fn is_white_fill_rect(primitive: &GraphicPrimitive) -> bool {
+    if !primitive.stroke_color.is_empty() {
+        return false;
+    }
+    matches!(
+        parse_hex_rgb(&primitive.fill_color),
+        Some([r, g, b]) if r >= 0xF5 && g >= 0xF5 && b >= 0xF5
+    )
+}
+
+fn graphic_kind_index(kind: GraphicKind) -> usize {
+    match kind {
+        GraphicKind::Rect => 0,
+        GraphicKind::Line => 1,
+        GraphicKind::Curve => 2,
+    }
+}
+
+/// Cluster nearby vector primitives (lines, rects, curves) into figure
+/// regions, skipping table frames, underlines, long rules, page backgrounds
+/// and text-heavy form boxes. Mirrors the native engine's vector-graphics
+/// heuristics: text whose centre falls inside a kept figure is chart/diagram
+/// labelling and is rendered inside the figure bitmap instead of the text.
+fn vector_graphic_regions(
+    graphics: &[GraphicPrimitive],
+    chars: &[PdfChar],
+    table_boxes: &[BBox],
+    image_bboxes: &[BBox],
+    width: f64,
+    height: f64,
+) -> Vec<BBox> {
+    if graphics.is_empty() || !(width > 0.0 && height > 0.0) {
+        return Vec::new();
+    }
+    let mut shapes: Vec<(BBox, GraphicKind)> = Vec::new();
+    for primitive in graphics {
+        if !primitive.bbox.iter().all(|value| value.is_finite()) {
+            continue;
+        }
+        let x0 = primitive.bbox[0].min(primitive.bbox[2]).max(0.0);
+        let top = primitive.bbox[1].min(primitive.bbox[3]).max(0.0);
+        let x1 = primitive.bbox[0].max(primitive.bbox[2]).min(width);
+        let bottom = primitive.bbox[1].max(primitive.bbox[3]).min(height);
+        if x1 < x0 || bottom < top {
+            continue;
+        }
+        let box_w = x1 - x0;
+        let box_h = bottom - top;
+        if box_w <= 0.0 && box_h <= 0.0 {
+            continue;
+        }
+        if primitive.kind == GraphicKind::Rect && box_w.min(box_h) <= 3.0 {
+            continue;
+        }
+        if primitive.kind == GraphicKind::Rect && is_white_fill_rect(primitive) {
+            continue;
+        }
+        if box_w >= 0.85 * width && box_h >= 0.85 * height {
+            continue;
+        }
+        if (box_w >= 0.75 * width && box_h <= 3.0) || (box_h >= 0.75 * height && box_w <= 3.0) {
+            continue;
+        }
+        let cx = (x0 + x1) / 2.0;
+        let cy = (top + bottom) / 2.0;
+        if table_boxes
+            .iter()
+            .any(|bbox| point_in_bbox(bbox, cx, cy, 2.0))
+        {
+            continue;
+        }
+        if image_bboxes
+            .iter()
+            .any(|bbox| point_in_bbox(bbox, cx, cy, 1.0))
+        {
+            continue;
+        }
+        shapes.push(([x0, top, x1, bottom], primitive.kind));
+    }
+    if shapes.len() < VECTOR_MIN_OBJECTS {
+        return Vec::new();
+    }
+
+    let mut clusters: Vec<(BBox, usize, [usize; 3])> = Vec::new();
+    for (bbox, kind) in shapes {
+        let mut merged = bbox;
+        let mut count = 1usize;
+        let mut kinds = [0usize; 3];
+        kinds[graphic_kind_index(kind)] = 1;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut remaining: Vec<(BBox, usize, [usize; 3])> = Vec::with_capacity(clusters.len());
+            for (cluster_bbox, cluster_count, cluster_kinds) in clusters.drain(..) {
+                let far = merged[2] + VECTOR_PAD < cluster_bbox[0]
+                    || cluster_bbox[2] + VECTOR_PAD < merged[0]
+                    || merged[3] + VECTOR_PAD < cluster_bbox[1]
+                    || cluster_bbox[3] + VECTOR_PAD < merged[1];
+                if far {
+                    remaining.push((cluster_bbox, cluster_count, cluster_kinds));
+                } else {
+                    merged = [
+                        merged[0].min(cluster_bbox[0]),
+                        merged[1].min(cluster_bbox[1]),
+                        merged[2].max(cluster_bbox[2]),
+                        merged[3].max(cluster_bbox[3]),
+                    ];
+                    count += cluster_count;
+                    for slot in 0..3 {
+                        kinds[slot] += cluster_kinds[slot];
+                    }
+                    changed = true;
+                }
+            }
+            clusters = remaining;
+        }
+        clusters.push((merged, count, kinds));
+    }
+
+    let mut regions = Vec::new();
+    for (bbox, count, kinds) in clusters {
+        let box_w = bbox[2] - bbox[0];
+        let box_h = bbox[3] - bbox[1];
+        if count < VECTOR_MIN_OBJECTS || box_w < VECTOR_MIN_WIDTH || box_h < VECTOR_MIN_HEIGHT {
+            continue;
+        }
+        if box_w >= 0.9 * width && box_h >= 0.6 * height {
+            continue;
+        }
+        if kinds[0] + kinds[2] == 0 {
+            continue;
+        }
+        let text_chars = chars
+            .iter()
+            .filter(|ch| {
+                let cx = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+                let cy = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+                !ch.text.trim().is_empty() && center_inside(bbox, cx, cy)
+            })
+            .count();
+        if text_chars >= 80 && kinds[0] + kinds[2] < 4 && count < 12 {
+            continue;
+        }
+        let pad = 2.0;
+        let region = [
+            (bbox[0] - pad).max(0.0),
+            (bbox[1] - pad).max(0.0),
+            (bbox[2] + pad).min(width),
+            (bbox[3] + pad).min(height),
+        ];
+        if region[2] - region[0] < 8.0 || region[3] - region[1] < 8.0 {
+            continue;
+        }
+        regions.push(region);
+    }
+    regions.sort_by(|a, b| a[1].total_cmp(&b[1]).then_with(|| a[0].total_cmp(&b[0])));
+    regions
+}
+
+/// Expanded box around a raster figure where stray vector labels still belong
+/// to the figure (PDFs often draw axis/annotation labels just outside the
+/// embedded image bitmap).
+const FIGURE_LABEL_PAD: f64 = 24.0;
+
+/// True when a vector "table" is really a diagram grid drawn inside figure
+/// box(es): its centre lies in a box or most of its area is covered.
+fn table_inside_boxes(table_bbox: BBox, boxes: &[BBox]) -> bool {
+    if boxes.is_empty() {
+        return false;
+    }
+    let [x0, top, x1, bottom] = table_bbox;
+    if ![x0, top, x1, bottom].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    let area = (x1 - x0).max(0.0) * (bottom - top).max(0.0);
+    if area <= 0.0 {
+        return false;
+    }
+    let cx = (x0 + x1) / 2.0;
+    let cy = (top + bottom) / 2.0;
+    if boxes.iter().any(|bbox| center_inside(*bbox, cx, cy)) {
+        return true;
+    }
+    let mut overlap = 0.0;
+    for bbox in boxes {
+        let width = (x1.min(bbox[2]) - x0.max(bbox[0])).max(0.0);
+        let height = (bottom.min(bbox[3]) - top.max(bbox[1])).max(0.0);
+        overlap += width * height;
+    }
+    overlap >= 0.5 * area
+}
+
+/// Merge figure regions that sit side by side on the same rows with only a
+/// narrow gap (a single diagram split into two clusters by its own vector
+/// whitespace). Keeps figure-gap labels with the figure.
+fn merge_figure_regions(regions: &[BBox]) -> Vec<BBox> {
+    const MAX_GAP: f64 = 40.0;
+    const MIN_VERTICAL_OVERLAP: f64 = 0.6;
+    let mut merged: Vec<BBox> = Vec::new();
+    for &region in regions {
+        let mut candidate = region;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut remaining = Vec::with_capacity(merged.len());
+            for other in merged.drain(..) {
+                let gap = if candidate[2] < other[0] {
+                    other[0] - candidate[2]
+                } else if other[2] < candidate[0] {
+                    candidate[0] - other[2]
+                } else {
+                    0.0
+                };
+                let overlap_top = candidate[1].max(other[1]);
+                let overlap_bottom = candidate[3].min(other[3]);
+                let overlap = (overlap_bottom - overlap_top).max(0.0);
+                let height = (candidate[3] - candidate[1])
+                    .min(other[3] - other[1])
+                    .max(1.0);
+                if gap <= MAX_GAP && overlap >= MIN_VERTICAL_OVERLAP * height {
+                    candidate = [
+                        candidate[0].min(other[0]),
+                        candidate[1].min(other[1]),
+                        candidate[2].max(other[2]),
+                        candidate[3].max(other[3]),
+                    ];
+                    changed = true;
+                } else {
+                    remaining.push(other);
+                }
+            }
+            merged = remaining;
+        }
+        merged.push(candidate);
+    }
+    merged
+}
+
+/// Captions sit right beside figures and start with a label word; everything
+/// else inside the padded figure box is a chart/diagram label.
+fn starts_like_caption(text: &str) -> bool {
+    let lower = text.trim_start().to_lowercase();
+    ["figure", "fig.", "fig ", "table", "таблица", "рис.", "рис "]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn keep_block_outside_figures(block: &Block, figure_boxes: &[BBox]) -> bool {
+    if figure_boxes.is_empty() || matches!(block.kind, BlockKind::Table | BlockKind::Image) {
+        return true;
+    }
+    let [x0, top, x1, bottom] = block.bbox;
+    if ![x0, top, x1, bottom].iter().all(|value| value.is_finite()) {
+        return true;
+    }
+    let cx = (x0 + x1) / 2.0;
+    let cy = (top + bottom) / 2.0;
+    let near_figure = figure_boxes.iter().any(|box_| {
+        cx >= box_[0] - FIGURE_LABEL_PAD
+            && cx <= box_[2] + FIGURE_LABEL_PAD
+            && cy >= box_[1] - FIGURE_LABEL_PAD
+            && cy <= box_[3] + FIGURE_LABEL_PAD
+    });
+    !near_figure || starts_like_caption(&block.text)
 }
 
 fn keep_image(
@@ -370,6 +773,7 @@ mod tests {
             italic: false,
             underline: false,
             color: String::new(),
+            rotated: false,
         };
         let chars = vec![ch("A"), ch(" "), ch("\r"), ch("\n"), ch("б"), ch("")];
         assert_eq!(non_ws_chars(&chars), 2);

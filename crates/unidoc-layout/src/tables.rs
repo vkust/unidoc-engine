@@ -901,6 +901,24 @@ pub fn extract_vector_tables(
             }
         }
 
+        // Diagram boxes and figure axis grids form small "tables" around a
+        // single label; a real table carries at least two non-empty cells.
+        // A rotated single-cell strip is allowed: that is how vertical table
+        // headers are tested (and occasionally appear).
+        let non_empty_cells = rows
+            .iter()
+            .flatten()
+            .filter(|text| !text.trim().is_empty())
+            .count();
+        let rotated_cell = cells
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|cell| cell.rotation != 0.0);
+        if non_empty_cells < 2 && !rotated_cell {
+            continue;
+        }
+
         let table_bbox = [
             grid.col_edges[0],
             grid.row_edges[0],

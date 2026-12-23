@@ -7,13 +7,15 @@
 //! Because `TextLine` carries only the union bbox, word positions inside a
 //! line are distributed proportionally by character count.
 //!
-//! `reading_order` infers columns from block geometry (the signature has no
-//! lines), treats full-width blocks as band splitters and reads each band
-//! column by column, top to bottom.
+//! `reading_order` infers columns from the horizontal coverage of block text
+//! lines, treats blocks crossing a gutter (titles, full-width figures/tables)
+//! as band splitters and reads each band column by column, top to bottom.
 
 use std::cmp::Ordering;
 
 use unidoc_model::{Block, BlockKind, TextLine};
+
+use crate::lines::find_column_gutters;
 
 /// Occupancy profile resolution: 1 bin = 1% of the page width.
 const BINS: usize = 100;
@@ -27,6 +29,8 @@ const MIN_COLUMN_WORDS: usize = 5;
 const MIN_COLUMN_SHARE: f64 = 0.30;
 /// A block at least this wide (fraction of the page) is full-width.
 const FULL_WIDTH_RATIO: f64 = 0.72;
+/// Narrowest strip accepted as a column between two gutters.
+const MIN_COLUMN_WIDTH: f64 = 24.0;
 
 #[derive(Debug, Clone, Copy)]
 struct ColumnRun {
@@ -181,61 +185,100 @@ pub fn column_ranges(lines: &[TextLine], page_width: f64) -> Vec<(f64, f64)> {
 /// block center (a column can consist of a single block in synthetic pages).
 /// Tables and images are left out of the profile: they often span the gutter
 /// between text columns and are attributed (or treated as splitters) later.
+/// Infer column x-ranges from horizontal line coverage.
+///
+/// Every text line (or a block's bbox when it carries no line geometry) adds
+/// one to the 1pt bins it spans. Columns fill their bins densely; a column
+/// gutter is a persistent low-coverage valley between them, even when one
+/// column only holds a figure caption. Tables and images are left out of the
+/// profile because they often span the gutter and are handled as splitters.
 fn detect_block_columns(blocks: &[Block], page_width: f64) -> Vec<(f64, f64)> {
-    let wide_limit = FULL_WIDTH_RATIO * page_width;
-    let mut occupancy = vec![0usize; BINS];
-    let mut centers = Vec::new();
+    let mut spans: Vec<(f64, f64)> = Vec::new();
     for block in blocks {
         if matches!(block.kind, BlockKind::Table | BlockKind::Image) {
             continue;
         }
+        let mut added_line = false;
+        for line in &block.lines {
+            let [x0, _top, x1, _bottom] = line.bbox;
+            if x0.is_finite() && x1.is_finite() && x1 > x0 {
+                spans.push((x0.clamp(0.0, page_width), x1.clamp(0.0, page_width)));
+                added_line = true;
+            }
+        }
+        if added_line {
+            continue;
+        }
         let [x0, _top, x1, _bottom] = block.bbox;
-        if !x0.is_finite() || !x1.is_finite() {
-            continue;
-        }
-        let width = x1 - x0;
-        if width <= 0.0 || width >= wide_limit {
-            continue;
-        }
-        let start_bin = bin_index(x0, page_width);
-        let end_bin = bin_index(x1, page_width).max(start_bin);
-        for slot in &mut occupancy[start_bin..=end_bin] {
-            *slot += 1;
-        }
-        centers.push((x0 + x1) / 2.0);
-    }
-
-    let mut runs = Vec::new();
-    for (start_bin, end_bin) in runs_from_occupancy(&occupancy) {
-        if end_bin - start_bin + 1 < MIN_RUN_BINS {
-            continue;
-        }
-        let has_center = centers.iter().any(|&center| {
-            let position = center / page_width * BINS as f64;
-            position >= start_bin as f64 && position <= end_bin as f64
-        });
-        if has_center {
-            runs.push(ColumnRun {
-                start_bin,
-                end_bin,
-                words: 0,
-            });
+        if x0.is_finite() && x1.is_finite() && x1 > x0 {
+            spans.push((x0.clamp(0.0, page_width), x1.clamp(0.0, page_width)));
         }
     }
-    if runs.len() < 2 {
+    if spans.len() < 2 {
         return Vec::new();
     }
-    runs.iter().map(|run| run_range(run, page_width)).collect()
+    let min_x = spans
+        .iter()
+        .map(|span| span.0)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = spans
+        .iter()
+        .map(|span| span.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !min_x.is_finite() || !max_x.is_finite() || max_x - min_x < 20.0 {
+        return Vec::new();
+    }
+    let start = min_x.floor() as i64;
+    let end = max_x.ceil() as i64;
+    let bin_count = (end - start).max(1) as usize;
+    let mut coverage = vec![0usize; bin_count];
+    for &(x0, x1) in &spans {
+        let b0 = ((x0.floor() as i64) - start).clamp(0, bin_count as i64 - 1) as usize;
+        let b1 = ((x1.ceil() as i64) - start).clamp(0, bin_count as i64 - 1) as usize;
+        for slot in &mut coverage[b0..=b1] {
+            *slot += 1;
+        }
+    }
+    let gutters = find_column_gutters(&coverage);
+    if gutters.is_empty() {
+        return Vec::new();
+    }
+    let mut columns = Vec::new();
+    let mut left = start as f64;
+    for (g0, g1) in gutters {
+        columns.push((left, start as f64 + g0 as f64));
+        left = start as f64 + g1 as f64;
+    }
+    columns.push((left, end as f64));
+    columns
+        .into_iter()
+        .filter(|&(a, b)| b - a >= MIN_COLUMN_WIDTH)
+        .collect()
 }
 
-fn spans_multiple_columns(block: &Block, column_centers: &[f64]) -> bool {
+/// True when a block crosses the gutter between two or more columns by a
+/// meaningful share of its width (titles, full-width tables/figures, centered
+/// author blocks). A small tail spilling into the gutter still belongs to its
+/// own column.
+fn spans_multiple_columns(block: &Block, columns: &[(f64, f64)], page_width: f64) -> bool {
     let [x0, _top, x1, _bottom] = block.bbox;
     if !x0.is_finite() || !x1.is_finite() {
         return false;
     }
-    column_centers
+    let width = x1 - x0;
+    if width <= 0.0 {
+        return false;
+    }
+    if width >= FULL_WIDTH_RATIO * page_width {
+        return true;
+    }
+    let threshold = (0.12 * width).max(4.0);
+    columns
         .iter()
-        .filter(|&&center| center >= x0 && center <= x1)
+        .filter(|&&(start, end)| {
+            let overlap = x1.min(end) - x0.max(start);
+            overlap >= threshold
+        })
         .count()
         >= 2
 }
@@ -278,12 +321,14 @@ fn sort_single_column(mut blocks: Vec<Block>) -> Vec<Block> {
 
 /// Reorder page blocks into column-major reading order.
 ///
-/// Full-width blocks (width >= 72% of the page, or blocks whose bbox covers
-/// the centers of 2+ detected columns) split the page into horizontal bands
-/// and keep their vertical place between bands. Inside each band blocks are
-/// sorted column by column, top to bottom; blocks not attributable to a
-/// column follow the column groups sorted by `(top, x0)`. Single-column pages
-/// keep the original relative order of blocks with equal `(top, x0)`.
+/// Blocks that cross the gutter between columns (titles, full-width figures,
+/// tables, centered author lines) split the page into horizontal bands and
+/// keep their vertical place between bands. Inside each band blocks are sorted
+/// column by column, top to bottom; blocks not attributable to any column
+/// follow the column groups sorted by `(top, x0)`. A block sharing a top edge
+/// with a splitter is placed after it, so author lines beside a centered
+/// author block stay in the header band. Single-column pages keep their
+/// top-to-bottom order.
 pub fn reading_order(blocks: Vec<Block>, page_width: f64) -> Vec<Block> {
     if blocks.len() < 2 {
         return blocks;
@@ -295,36 +340,23 @@ pub fn reading_order(blocks: Vec<Block>, page_width: f64) -> Vec<Block> {
     if columns.len() < 2 {
         return sort_single_column(blocks);
     }
-    let column_centers: Vec<f64> = columns
-        .iter()
-        .map(|&(start, end)| (start + end) / 2.0)
-        .collect();
-    let wide_limit = FULL_WIDTH_RATIO * page_width;
 
     struct Meta {
         splitter: bool,
         column: Option<usize>,
-        center_y: f64,
     }
     let metas: Vec<Meta> = blocks
         .iter()
         .map(|block| {
             let [x0, top, x1, bottom] = block.bbox;
             let valid = [x0, top, x1, bottom].iter().all(|v| v.is_finite());
-            let width = if valid { (x1 - x0).max(0.0) } else { 0.0 };
-            let splitter =
-                valid && (width >= wide_limit || spans_multiple_columns(block, &column_centers));
+            let splitter = valid && spans_multiple_columns(block, &columns, page_width);
             let column = if splitter {
                 None
             } else {
                 column_of(block, &columns)
             };
-            let center_y = if valid { (top + bottom) / 2.0 } else { top };
-            Meta {
-                splitter,
-                column,
-                center_y,
-            }
+            Meta { splitter, column }
         })
         .collect();
 
@@ -336,7 +368,7 @@ pub fn reading_order(blocks: Vec<Block>, page_width: f64) -> Vec<Block> {
     splitters.sort_by(|&a, &b| {
         blocks[a].bbox[1]
             .total_cmp(&blocks[b].bbox[1])
-            .then_with(|| a.cmp(&b))
+            .then_with(|| blocks[a].bbox[0].total_cmp(&blocks[b].bbox[0]))
     });
 
     let mut bands: Vec<Vec<usize>> = vec![Vec::new(); splitters.len() + 1];
@@ -344,19 +376,68 @@ pub fn reading_order(blocks: Vec<Block>, page_width: f64) -> Vec<Block> {
         if meta.splitter {
             continue;
         }
+        let top = blocks[index].bbox[1];
+        if !top.is_finite() {
+            bands[0].push(index);
+            continue;
+        }
         let band = splitters
             .iter()
-            .filter(|&&splitter| {
-                let [_, top, _, bottom] = blocks[splitter].bbox;
-                meta.center_y > (top + bottom) / 2.0
-            })
+            .filter(|&&splitter| blocks[splitter].bbox[1] <= top + 0.5)
             .count();
         bands[band].push(index);
     }
 
+    // Title pages occasionally open with a teaser figure at the top of the
+    // right column above the abstract (ResNet, Figure 1). When such a page has
+    // a spanning header above both columns and the right column's topmost
+    // block is an image starting above the left column's first block, the
+    // figure column leads. Normal two-column pages and pages whose columns
+    // both start with text stay left-to-right.
+    let mut column_order: Vec<usize> = (0..columns.len()).collect();
+    if columns.len() == 2 {
+        let overlaps_splitter = |block: &Block| {
+            splitters.iter().any(|&splitter| {
+                let other = &blocks[splitter];
+                block.bbox[1] < other.bbox[3] && block.bbox[3] > other.bbox[1]
+            })
+        };
+        let column_top = |column: usize| {
+            blocks
+                .iter()
+                .enumerate()
+                .filter(|(index, block)| {
+                    !metas[*index].splitter
+                        && metas[*index].column == Some(column)
+                        && !overlaps_splitter(block)
+                })
+                .filter_map(|(_, block)| block.bbox[1].is_finite().then_some(block.bbox[1]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let left_top = column_top(0);
+        let right_top = column_top(1);
+        let min_column_top = left_top.min(right_top);
+        let header_above = min_column_top.is_finite()
+            && splitters.iter().any(|&index| {
+                let top = blocks[index].bbox[1];
+                top.is_finite() && top <= min_column_top + 0.5
+            });
+        let right_starts_with_image = right_top.is_finite()
+            && blocks.iter().enumerate().any(|(index, block)| {
+                !metas[index].splitter
+                    && metas[index].column == Some(1)
+                    && !overlaps_splitter(block)
+                    && block.kind == BlockKind::Image
+                    && (block.bbox[1] - right_top).abs() <= 1.0
+            });
+        if header_above && right_starts_with_image && right_top < left_top {
+            column_order = vec![1, 0];
+        }
+    }
+
     let mut order = Vec::with_capacity(blocks.len());
     for (band_index, band) in bands.iter().enumerate() {
-        for column in 0..columns.len() {
+        for &column in &column_order {
             let mut items: Vec<usize> = band
                 .iter()
                 .copied()

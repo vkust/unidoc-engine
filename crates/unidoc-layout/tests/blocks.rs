@@ -448,16 +448,28 @@ fn bullet_runs_strip_marker_and_match_text() {
 }
 
 #[test]
-fn hyphen_continuation_joins_without_space_in_text_and_runs() {
+fn hyphen_continuation_dehyphenates_in_text_and_runs() {
     let lines = vec![
         line("A hyphen-", 50.0, 100.0, 300.0, 10.0, false),
         line("ated word.", 50.0, 113.0, 300.0, 10.0, false),
     ];
     let blocks = classify_lines(&lines, 595.0, 842.0);
     assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].text, "A hyphen-ated word.");
+    assert_eq!(blocks[0].text, "A hyphenated word.");
     assert_eq!(blocks[0].runs.len(), 1);
-    assert_eq!(blocks[0].runs[0].text, "A hyphen-ated word.");
+    assert_eq!(blocks[0].runs[0].text, "A hyphenated word.");
+}
+
+#[test]
+fn cyrillic_hyphenated_compound_keeps_hyphen_at_line_break() {
+    let lines = vec![
+        line("транспортно-", 50.0, 100.0, 300.0, 10.0, false),
+        line("логистических связей", 50.0, 113.0, 300.0, 10.0, false),
+    ];
+    let blocks = classify_lines(&lines, 595.0, 842.0);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].text, "транспортно-логистических связей");
+    assert_eq!(blocks[0].runs[0].text, "транспортно-логистических связей");
 }
 
 #[test]

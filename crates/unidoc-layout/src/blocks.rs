@@ -91,6 +91,31 @@ fn ends_with_continuation_hyphen(text: &str) -> bool {
     text.chars().last().is_some_and(is_continuation_hyphen)
 }
 
+fn is_cyrillic_letter(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F
+    )
+}
+
+/// True when a line-break hyphen joins two Latin-script word parts (soft
+/// hyphenation, as in English papers: "learn-" + "ing" -> "learning"). In
+/// Cyrillic typography a compound hyphen at the line break is genuine and is
+/// kept ("транспортно-" + "логистических" -> "транспортно-логистических").
+fn dehyphenate_line_break(prev: &str, next: &str) -> bool {
+    let before = prev
+        .trim_end()
+        .trim_end_matches(is_continuation_hyphen)
+        .chars()
+        .rev()
+        .find(|ch| ch.is_alphabetic());
+    let after = next.chars().find(|ch| ch.is_alphabetic());
+    match (before, after) {
+        (Some(a), Some(b)) => !is_cyrillic_letter(a) && !is_cyrillic_letter(b),
+        _ => false,
+    }
+}
+
 fn ends_with_any(text: &str, chars: &[char]) -> bool {
     text.chars().last().is_some_and(|ch| chars.contains(&ch))
 }
@@ -600,11 +625,14 @@ fn glue_runs(cur: &[&TextLine]) -> Vec<TextRun> {
         if piece.is_empty() {
             continue;
         }
-        if prev_piece
-            .as_deref()
-            .is_some_and(|prev| !ends_with_continuation_hyphen(prev))
-        {
-            append_separator(&mut runs);
+        if let Some(prev) = prev_piece.as_deref() {
+            if ends_with_continuation_hyphen(prev) {
+                if dehyphenate_line_break(prev, &piece) {
+                    strip_trailing_hyphen_from_runs(&mut runs);
+                }
+            } else {
+                append_separator(&mut runs);
+            }
         }
         if line.runs.is_empty() {
             push_run(
@@ -627,6 +655,30 @@ fn glue_runs(cur: &[&TextLine]) -> Vec<TextRun> {
         prev_piece = Some(piece);
     }
     runs
+}
+
+/// Remove the trailing continuation hyphen from the last run when the line
+/// break soft-hyphenated a word.
+fn strip_trailing_hyphen_from_runs(runs: &mut Vec<TextRun>) {
+    while let Some(last) = runs.last_mut() {
+        if last.text.is_empty() {
+            runs.pop();
+            continue;
+        }
+        let trimmed = last.text.trim_end();
+        if trimmed.chars().last().is_some_and(is_continuation_hyphen) {
+            let mut chars: Vec<char> = last.text.chars().collect();
+            while chars.last().is_some_and(|ch| ch.is_whitespace()) {
+                chars.pop();
+            }
+            chars.pop();
+            last.text = chars.into_iter().collect();
+            if last.text.is_empty() {
+                runs.pop();
+            }
+        }
+        return;
+    }
 }
 
 fn compute_first_line_indent(cur: &[&TextLine], size: f64) -> f64 {
@@ -696,7 +748,15 @@ fn flush_group(
             continue;
         }
         if let Some(prev) = prev_piece.as_deref() {
-            if !ends_with_continuation_hyphen(prev) {
+            if ends_with_continuation_hyphen(prev) {
+                // Soft Latin hyphenation joins the word directly; Cyrillic
+                // compounds keep the hyphen (still without a space).
+                if dehyphenate_line_break(prev, &piece)
+                    && text.chars().last().is_some_and(is_continuation_hyphen)
+                {
+                    text.pop();
+                }
+            } else {
                 text.push(' ');
             }
         }

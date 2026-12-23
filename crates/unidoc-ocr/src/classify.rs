@@ -3,8 +3,11 @@
 //! Each detected crop is resized to height 48 while preserving the aspect
 //! ratio (width capped at 192, padded with zeros on the right), normalized
 //! with `(x / 255 - 0.5) / 0.5` and fed to the PP-OCR text-line classifier.
-//! When the 180° class wins with probability above 0.9 the crop is rotated
-//! by 180° before recognition.
+//!
+//! The classifier is used to resolve whether a page whose axis was detected
+//! as horizontal is upright or upside down. It is deliberately not applied
+//! per line: on long Cyrillic lines the model confidently predicts 180° for
+//! upright text, and rotating such crops makes recognition drop the line.
 
 use std::sync::Mutex;
 
@@ -18,8 +21,6 @@ use crate::OcrError;
 
 const CLS_HEIGHT: u32 = 48;
 const CLS_WIDTH: u32 = 192;
-/// Probability above which a 180° classification flips the crop.
-const CLS_FLIP_THRESHOLD: f32 = 0.9;
 
 /// Text-line orientation classifier wrapping a reusable session.
 #[derive(Debug)]
@@ -102,15 +103,6 @@ impl Classifier {
         } else {
             Ok((false, p0))
         }
-    }
-
-    /// Whether the crop should be rotated by 180° before recognition.
-    ///
-    /// Requires the 180° class to win with probability above 0.9, so a
-    /// low-confidence guess does not corrupt an otherwise upright line.
-    pub fn needs_rotate_180(&self, crop: &RgbImage) -> Result<bool, OcrError> {
-        let (is_180, prob) = self.classify_180(crop)?;
-        Ok(is_180 && prob > CLS_FLIP_THRESHOLD)
     }
 }
 

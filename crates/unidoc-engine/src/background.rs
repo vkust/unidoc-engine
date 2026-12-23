@@ -7,7 +7,8 @@
 
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use unidoc_model::{BBox, ImageAsset};
 use unidoc_pdf::{GraphicKind, GraphicPrimitive};
 
@@ -100,10 +101,21 @@ pub fn render_background(
     if !drew {
         return None;
     }
+    // Fast zlib compression keeps the per-document encode time small for the
+    // mostly transparent page bitmap; the decoded pixels are unchanged.
     let mut png = Vec::new();
-    DynamicImage::ImageRgba8(canvas)
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .ok()?;
+    PngEncoder::new_with_quality(
+        &mut Cursor::new(&mut png),
+        CompressionType::Fast,
+        PngFilterType::Adaptive,
+    )
+    .write_image(
+        canvas.as_raw(),
+        px_width,
+        px_height,
+        ExtendedColorType::Rgba8,
+    )
+    .ok()?;
     Some(ImageAsset {
         data: png,
         ext: "png".to_string(),

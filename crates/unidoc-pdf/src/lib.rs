@@ -63,6 +63,22 @@ fn pdfium() -> Result<&'static Pdfium, String> {
         .map_err(Clone::clone)
 }
 
+/// File name of the PDFium shared library on this platform.
+fn pdfium_library_name() -> String {
+    format!(
+        "{}pdfium{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// PDFium library shipped next to the executable, if any.
+fn sibling_pdfium() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(pdfium_library_name());
+    candidate.is_file().then_some(candidate)
+}
+
 fn init_pdfium() -> Result<Pdfium, String> {
     let explicit = std::env::var_os("PDFIUM_PATH")
         .filter(|value| !value.is_empty())
@@ -74,11 +90,32 @@ fn init_pdfium() -> Result<Pdfium, String> {
             .map_err(|err| format!("cannot bind PDFium from {}: {err}", path.display()));
     }
 
+    // A PDFium library deployed next to the executable (packaged builds ship
+    // one next to the ONNX Runtime DLLs) is loaded directly; this skips the
+    // per-launch cache verification of the embedded copy below.
+    if let Some(path) = sibling_pdfium() {
+        return Pdfium::bind_to_library(&path)
+            .map(Pdfium::new)
+            .map_err(|err| format!("cannot bind PDFium from {}: {err}", path.display()));
+    }
+
     // The `bundled` feature of pdfium-bundled embeds libpdfium into the
     // binary, so deployed executables work offline on first run. The library
     // is extracted to the user cache directory on first bind.
-    pdfium_bundled::bind_bundled()
-        .map_err(|err| format!("cannot initialize PDFium (pdfium-bundled): {err}"))
+    //
+    // `ensure_pdfium_bundled` verifies the cached file against the pinned
+    // SHA-256; binding that path directly avoids a second full read + hash
+    // that `bind_bundled` performs on the same file in the same call.
+    let path = pdfium_bundled::ensure_pdfium_bundled()
+        .map_err(|err| format!("cannot initialize PDFium (pdfium-bundled): {err}"))?;
+    Pdfium::bind_to_library(&path)
+        .map(Pdfium::new)
+        .map_err(|err| {
+            format!(
+                "cannot initialize PDFium (pdfium-bundled): cannot bind {}: {err}",
+                path.display()
+            )
+        })
 }
 
 /// An opened PDF document backed by PDFium.

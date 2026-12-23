@@ -7,13 +7,39 @@
 //! text runs, and real word gaps come from those markers (or from geometry
 //! when a row has no marker at all).
 
+use std::collections::HashSet;
+
 use unidoc_model::{BBox, TextLine, TextRun};
 use unidoc_pdf::PdfChar;
 
-/// Split a visual row when the horizontal gap exceeds this many font sizes.
+/// Fallback split threshold (when a page has no detected column gutter):
+/// split rows at gaps wider than this many font sizes / points (the original
+/// heuristic for far-apart header fields).
 const SPLIT_FONT_FACTOR: f64 = 3.0;
-/// Minimum horizontal split gap in PDF points.
 const SPLIT_MIN_GAP: f64 = 24.0;
+/// Minimum width (PDF points) of a vertical strip that is empty in most text
+/// rows to count as a column gutter. Bins in a gutter are crossed only by
+/// full-width elements (titles, abstracts, figures).
+const MIN_GUTTER_WIDTH: f64 = 10.0;
+/// A run of low-coverage bins is a gutter when its densest bin is at most this
+/// share of the lower average coverage on the 40pt strips beside it. Comparing
+/// with the sides (instead of a page-wide median) keeps a sparse column — for
+/// example a page where one column holds only a figure caption — from looking
+/// like one broad gutter.
+const GUTTER_SIDE_RATIO: f64 = 0.55;
+/// Width (in 1pt bins) of the strips beside a candidate gutter.
+const GUTTER_SIDE_WINDOW: usize = 40;
+/// Maximum distance between a glyph's bottom and a row's mean baseline,
+/// relative to the smaller font size, for same-size glyphs to join the row.
+/// Tight glyph boxes of one line vary by up to ~0.3 em (descenders below the
+/// baseline), while consecutive lines are ~1.2 em apart; grouping by "any
+/// vertical overlap" cascaded across tightly spaced lines and merged columns.
+const ROW_BASELINE_TOLERANCE: f64 = 0.4;
+/// Tolerance for script-size glyphs (super/subscripts) relative to the smaller
+/// font size, so they stay attached to their line despite the baseline shift.
+/// Scaling by the smaller size keeps tiny figure labels (font size 1) from
+/// joining a large-font row.
+const ROW_SCRIPT_TOLERANCE: f64 = 0.55;
 
 /// Map a raw PDF font name to a familiar Word font family.
 ///
@@ -120,13 +146,11 @@ struct Glyph {
     italic: bool,
     underline: bool,
     color: String,
-}
-
-/// Position of a whitespace character (real space glyph or PDFium synthetic
-/// space with a collapsed box).
-#[derive(Debug, Clone, Copy)]
-struct SpaceMarker {
-    bbox: BBox,
+    /// Index of the source character in the PDFium text-page order. Spaces
+    /// are attached to the glyphs around them in this order because PDFium's
+    /// synthetic space boxes can be misplaced (for example inside the
+    /// preceding glyph when the PDF scales the text matrix).
+    order: usize,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +158,11 @@ struct Row {
     glyphs: Vec<Glyph>,
     top: f64,
     bottom: f64,
+    /// Mean glyph bottom (baseline estimate) used to assign glyphs.
+    baseline: f64,
+    baseline_sum: f64,
+    /// Largest font size seen in the row (reference for the tolerance).
+    font_size: f64,
 }
 
 fn round1(value: f64) -> f64 {
@@ -151,18 +180,13 @@ fn is_ignored_control(text: &str) -> bool {
     text != "\u{7f}" && text.chars().any(char::is_control)
 }
 
-/// Classify whitespace/control characters before glyph normalization.
-fn space_marker(ch: &PdfChar) -> Option<SpaceMarker> {
+/// True for whitespace characters (real spaces or PDFium synthetic space
+/// markers) before glyph normalization.
+fn is_space_char(ch: &PdfChar) -> bool {
     if ch.text.is_empty() || is_ignored_control(&ch.text) {
-        return None;
+        return false;
     }
-    if !ch.text.chars().all(char::is_whitespace) {
-        return None;
-    }
-    if ch.bbox.iter().any(|value| !value.is_finite()) {
-        return None;
-    }
-    Some(SpaceMarker { bbox: ch.bbox })
+    ch.text.chars().all(char::is_whitespace)
 }
 
 /// Normalize glyph placeholders and ZapfDingbats/Symbol marker characters.
@@ -191,7 +215,7 @@ fn normalize_text(text: &str, raw_font: &str) -> Option<(String, bool)> {
     Some((normalized, symbol))
 }
 
-fn glyph_from_char(ch: &PdfChar) -> Option<Glyph> {
+fn glyph_from_char(ch: &PdfChar, order: usize) -> Option<Glyph> {
     let [x0, top, x1, bottom] = ch.bbox;
     if ![x0, top, x1, bottom].iter().all(|v| v.is_finite()) {
         return None;
@@ -200,7 +224,24 @@ fn glyph_from_char(ch: &PdfChar) -> Option<Glyph> {
     if x1 <= x0 || bottom <= top {
         return None;
     }
-    let (text, symbol) = normalize_text(&ch.text, &ch.font_name)?;
+    let width = x1 - x0;
+    let height = bottom - top;
+    let size_guess = if ch.font_size.is_finite() && ch.font_size > 0.0 {
+        ch.font_size
+    } else {
+        height
+    };
+    // PDFium reports unmapped glyphs (for example the hyphen in a line-break
+    // hyphenation) as control characters or U+FFFE/U+FFFD. A wide, flat box
+    // is a hyphen; mapping it lets paragraph joining drop the break without a
+    // space.
+    let hyphen_like = width > height * 1.5 && height <= size_guess * 0.35;
+    let unmapped = is_ignored_control(&ch.text) || ch.text == "\u{fffe}" || ch.text == "\u{fffd}";
+    let (text, symbol) = if hyphen_like && unmapped {
+        ("-".to_string(), false)
+    } else {
+        normalize_text(&ch.text, &ch.font_name)?
+    };
 
     let size = if ch.font_size.is_finite() && ch.font_size > 0.0 {
         round1(ch.font_size)
@@ -225,6 +266,7 @@ fn glyph_from_char(ch: &PdfChar) -> Option<Glyph> {
         italic: ch.italic || is_italic_font(&ch.font_name),
         underline: ch.underline,
         color: ch.color.clone(),
+        order,
     })
 }
 
@@ -237,17 +279,13 @@ fn same_style(a: &TextRun, b: &TextRun) -> bool {
         && a.color == b.color
 }
 
-/// True when `marker` sits between the two glyphs and is vertically inside
-/// the row. Real spaces span the gap; PDFium synthetic spaces are collapsed
-/// points at the baseline, so the horizontal tolerance absorbs sidebearings.
-fn marker_in_gap(marker: &SpaceMarker, prev: &Glyph, next: &Glyph) -> bool {
-    let tol = (0.1 * prev.font_size.max(next.font_size)).max(0.5);
-    marker.bbox[0] >= prev.bbox[2] - tol && marker.bbox[2] <= next.bbox[0] + tol
-}
-
-fn marker_in_row(marker: &SpaceMarker, top: f64, bottom: f64) -> bool {
-    let margin = 1.5;
-    marker.bbox[1] <= bottom + margin && marker.bbox[3] >= top - margin
+/// True when PDFium emitted a space character between these two glyphs in
+/// text-page order. Synthetic space boxes can be misplaced geometrically (for
+/// example inside the preceding glyph when the PDF scales the text matrix),
+/// so the content order of characters is authoritative for spaces.
+fn gap_has_space_marker(prev: &Glyph, next: &Glyph, space_pairs: &HashSet<(usize, usize)>) -> bool {
+    let key = (prev.order.min(next.order), prev.order.max(next.order));
+    space_pairs.contains(&key)
 }
 
 fn gap_implies_space(prev: &Glyph, next: &Glyph) -> bool {
@@ -265,18 +303,17 @@ fn push_glyph(
     runs: &mut Vec<TextRun>,
     glyph: &Glyph,
     prev: Option<&Glyph>,
-    row_spaces: &[&SpaceMarker],
+    space_pairs: &HashSet<(usize, usize)>,
+    use_markers: bool,
 ) {
     if let Some(prev) = prev {
         // When PDFium reports spaces on this row (real glyphs or synthetic
-        // markers), trust them: tight digit/punctuation boxes can leave gaps
-        // larger than a space without an actual space character.
-        let separated = if row_spaces.is_empty() {
-            gap_implies_space(prev, glyph)
+        // markers), trust their content order: tight digit/punctuation boxes
+        // can leave gaps larger than a space without a space character.
+        let separated = if use_markers {
+            gap_has_space_marker(prev, glyph, space_pairs)
         } else {
-            row_spaces
-                .iter()
-                .any(|marker| marker_in_gap(marker, prev, glyph))
+            gap_implies_space(prev, glyph)
         };
         if separated {
             if let Some(last) = runs.last_mut() {
@@ -331,11 +368,15 @@ fn trim_runs(runs: &mut Vec<TextRun>) -> String {
     runs.iter().map(|run| run.text.as_str()).collect()
 }
 
-fn line_from_segment(segment: &[&Glyph], row_spaces: &[&SpaceMarker]) -> Option<TextLine> {
+fn line_from_segment(
+    segment: &[&Glyph],
+    space_pairs: &HashSet<(usize, usize)>,
+    use_markers: bool,
+) -> Option<TextLine> {
     let mut runs: Vec<TextRun> = Vec::new();
     let mut prev: Option<&Glyph> = None;
     for glyph in segment {
-        push_glyph(&mut runs, glyph, prev, row_spaces);
+        push_glyph(&mut runs, glyph, prev, space_pairs, use_markers);
         prev = Some(glyph);
     }
     let text = trim_runs(&mut runs);
@@ -380,47 +421,208 @@ fn line_from_segment(segment: &[&Glyph], row_spaces: &[&SpaceMarker]) -> Option<
     })
 }
 
+/// Detect vertical column gutters: x-strips that are crossed by glyphs in far
+/// fewer text rows than the median strip. Two-column papers keep such a strip
+/// empty across the body while titles or full-width notes cross it; justified
+/// word spaces of a single-column page never create a persistent empty strip.
+///
+/// Returns `None` when the page is too sparse to judge (too few rows or most
+/// x positions empty); the caller then falls back to the wide-gap heuristic.
+fn detect_column_gutters(rows: &[Row]) -> Option<Vec<(f64, f64)>> {
+    if rows.len() < 4 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    for row in rows {
+        for glyph in &row.glyphs {
+            if glyph.bbox[0].is_finite() && glyph.bbox[2].is_finite() {
+                min_x = min_x.min(glyph.bbox[0]);
+                max_x = max_x.max(glyph.bbox[2]);
+            }
+        }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || max_x - min_x < 20.0 {
+        return None;
+    }
+    let start = min_x.floor() as i64;
+    let end = max_x.ceil() as i64;
+    let bin_count = (end - start).max(1) as usize;
+    // Count glyph centres per 1pt bin: columns fill their bins densely. A
+    // real gutter is a deep valley compared with both adjacent columns even
+    // when full-width titles or captions cross it; a justified single-column
+    // page has no persistent deep valley at all.
+    let mut coverage = vec![0usize; bin_count];
+    for row in rows {
+        for glyph in &row.glyphs {
+            if !glyph.bbox[0].is_finite() || !glyph.bbox[2].is_finite() {
+                continue;
+            }
+            let center = (glyph.bbox[0] + glyph.bbox[2]) / 2.0;
+            let bin = ((center.floor() as i64) - start).clamp(0, bin_count as i64 - 1) as usize;
+            coverage[bin] += 1;
+        }
+    }
+    let gutters = find_column_gutters(&coverage);
+    // A page dense enough to evaluate columns but with no valleys is a normal
+    // single-column page: return an empty gutter list (not `None`), so rows
+    // are not split by the wide-gap fallback (justified text can stretch word
+    // spaces to 30-50pt).
+    Some(
+        gutters
+            .into_iter()
+            .map(|(run_start, run_end)| {
+                (
+                    start as f64 + run_start as f64,
+                    start as f64 + run_end as f64,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Find deep, wide valleys in a 1pt-bin coverage profile.
+///
+/// For every threshold the profile is split into maximal low runs. A run is a
+/// column gutter when it is at least [`MIN_GUTTER_WIDTH`] wide, does not touch
+/// the outer edges, is at most [`GUTTER_SIDE_RATIO`] of the average coverage on
+/// both adjacent strips, and is not nested in a wider accepted valley.
+pub(crate) fn find_column_gutters(coverage: &[usize]) -> Vec<(usize, usize)> {
+    let len = coverage.len();
+    if len < MIN_GUTTER_WIDTH as usize * 2 {
+        return Vec::new();
+    }
+    let max_threshold = coverage.iter().copied().max().unwrap_or(0).min(80);
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for threshold in 0..=max_threshold {
+        let mut index = 0usize;
+        while index < len {
+            if coverage[index] > threshold {
+                index += 1;
+                continue;
+            }
+            let run_start = index;
+            while index < len && coverage[index] <= threshold {
+                index += 1;
+            }
+            if run_start == 0 || index >= len {
+                continue;
+            }
+            if (index - run_start) < MIN_GUTTER_WIDTH as usize {
+                continue;
+            }
+            let left_start = run_start.saturating_sub(GUTTER_SIDE_WINDOW);
+            let right_end = (index + GUTTER_SIDE_WINDOW).min(len);
+            if left_start >= run_start || index >= right_end {
+                continue;
+            }
+            let left_avg = coverage[left_start..run_start].iter().sum::<usize>() as f64
+                / (run_start - left_start) as f64;
+            let right_avg = coverage[index..right_end].iter().sum::<usize>() as f64
+                / (right_end - index) as f64;
+            let side = left_avg.min(right_avg);
+            if side <= 0.0 {
+                continue;
+            }
+            let run_max = coverage[run_start..index]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0) as f64;
+            if run_max > GUTTER_SIDE_RATIO * side {
+                continue;
+            }
+            candidates.push((run_start, index));
+        }
+    }
+    candidates.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+    let mut selected: Vec<(usize, usize)> = Vec::new();
+    for candidate in candidates {
+        if selected
+            .iter()
+            .any(|&(start, end)| candidate.0 < end && start < candidate.1)
+        {
+            continue;
+        }
+        selected.push(candidate);
+    }
+    selected.sort_by_key(|&(start, _)| start);
+    selected
+}
+
 /// Group PDF characters into visual lines with styled runs.
 ///
 /// Whitespace-only, control and collapsed characters are never rendered as
-/// glyphs. Rows are grouped by vertical overlap of tight glyph boxes and split
-/// into separate lines at wide horizontal gaps (columns, fields). Runs merge
+/// glyphs. Rows are clustered by baseline and split into separate lines at
+/// persistent column gutters (or wide gaps on sparse pages). Runs merge
 /// adjacent glyphs with the same cleaned font, rounded size,
 /// bold/italic/underline and colour; word spaces come from PDFium's space
-/// characters (real or synthetic), falling back to inter-glyph gaps only on
-/// rows that have no space markers at all.
+/// characters (real or synthetic) in content order, falling back to
+/// inter-glyph gaps only on rows that have no space markers at all.
 pub fn lines_from_chars(chars: &[PdfChar]) -> Vec<TextLine> {
+    let rows = build_rows(chars);
+    let gutters = detect_column_gutters(&rows);
+    lines_from_rows(chars, rows, gutters)
+}
+
+/// Like [`lines_from_chars`], but detects column gutters from `layout_chars`
+/// instead of `chars`. The PDF pipeline passes all non-table characters
+/// (including figure labels that are removed from the final text) so that a
+/// figure occupying most of one column does not hide the page's gutter.
+pub fn lines_from_chars_with_context(chars: &[PdfChar], layout_chars: &[PdfChar]) -> Vec<TextLine> {
+    let rows = build_rows(chars);
+    let layout_rows = build_rows(layout_chars);
+    let gutters = detect_column_gutters(&layout_rows);
+    lines_from_rows(chars, rows, gutters)
+}
+
+fn build_rows(chars: &[PdfChar]) -> Vec<Row> {
     let mut glyphs: Vec<Glyph> = Vec::new();
-    let mut spaces: Vec<SpaceMarker> = Vec::new();
-    for ch in chars {
-        if let Some(marker) = space_marker(ch) {
-            spaces.push(marker);
+    for (order, ch) in chars.iter().enumerate() {
+        if ch.rotated || is_space_char(ch) {
             continue;
         }
-        if is_ignored_control(&ch.text) {
-            continue;
-        }
-        if let Some(glyph) = glyph_from_char(ch) {
+        if let Some(glyph) = glyph_from_char(ch, order) {
             glyphs.push(glyph);
         }
     }
 
     glyphs.sort_by(|a, b| {
-        a.bbox[1]
-            .total_cmp(&b.bbox[1])
+        a.bbox[3]
+            .total_cmp(&b.bbox[3])
             .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
     });
 
-    // Tight PDFium boxes give punctuation and descenders quite different tops,
-    // so rows are built from vertical overlap of the whole row range, not from
-    // equal tops.
+    // Tight PDFium boxes give punctuation and descenders quite different tops
+    // and bottoms, so glyphs are clustered by baseline (glyph bottom) instead
+    // of by raw overlap: a single overlapping glyph (for example a descender
+    // that touches the next line's ascender) must not grow a row into the
+    // next line and cascade across tightly spaced columns. Descenders sit up
+    // to ~0.3 em below the baseline, while consecutive lines are ~1.2 em
+    // apart; super/subscripts use a wider tolerance so they stay attached.
     let mut rows: Vec<Row> = Vec::new();
     for glyph in glyphs {
+        let bottom = glyph.bbox[3];
+        let glyph_center = (glyph.bbox[1] + glyph.bbox[3]) / 2.0;
         let mut best: Option<(usize, f64)> = None;
         for (index, row) in rows.iter().enumerate() {
-            let overlap = row.bottom.min(glyph.bbox[3]) - row.top.max(glyph.bbox[1]);
-            if overlap > 0.0 && best.is_none_or(|(_, best_overlap)| overlap > best_overlap) {
-                best = Some((index, overlap));
+            let smaller = glyph.font_size.min(row.font_size);
+            let larger = glyph.font_size.max(row.font_size);
+            // Real super/subscripts are at least half the body size; tiny
+            // figure labels (font size 1) must not capture body descenders.
+            let tolerance = if smaller < larger * 0.85 && smaller >= larger * 0.5 {
+                ROW_SCRIPT_TOLERANCE * smaller
+            } else {
+                ROW_BASELINE_TOLERANCE * smaller
+            };
+            let distance = (bottom - row.baseline).abs();
+            // Floating glyphs such as quotation marks sit above the baseline
+            // but inside the row's vertical band; keep them on that line.
+            let inside_band = glyph_center >= row.top - 0.5 && glyph_center <= row.bottom + 0.5;
+            if (distance <= tolerance || inside_band)
+                && best.is_none_or(|(_, best_distance)| distance < best_distance)
+            {
+                best = Some((index, distance));
             }
         }
         match best {
@@ -428,31 +630,141 @@ pub fn lines_from_chars(chars: &[PdfChar]) -> Vec<TextLine> {
                 let row = &mut rows[index];
                 row.top = row.top.min(glyph.bbox[1]);
                 row.bottom = row.bottom.max(glyph.bbox[3]);
+                row.baseline_sum += bottom;
+                row.font_size = row.font_size.max(glyph.font_size);
                 row.glyphs.push(glyph);
+                row.baseline = row.baseline_sum / row.glyphs.len() as f64;
             }
             None => rows.push(Row {
                 top: glyph.bbox[1],
                 bottom: glyph.bbox[3],
+                baseline: bottom,
+                baseline_sum: bottom,
+                font_size: glyph.font_size,
                 glyphs: vec![glyph],
             }),
+        }
+    }
+    merge_floating_rows(&mut rows);
+    rows.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
+    rows
+}
+
+/// Attach punctuation rows that have no ascenders (quotation marks, apostrophes)
+/// to the full text row whose vertical band contains them. Those glyphs are
+/// sorted before letters (their bottom is above the baseline), so baseline
+/// clustering creates a separate tiny row for them; merging restores the
+/// spaces that PDFium recorded around the quotation marks.
+fn merge_floating_rows(rows: &mut Vec<Row>) {
+    'outer: loop {
+        for index in 0..rows.len() {
+            let candidate = &rows[index];
+            let mut target = None;
+            for (other_index, other) in rows.iter().enumerate() {
+                if other_index == index {
+                    continue;
+                }
+                let contained = candidate.top >= other.top - 0.5
+                    && candidate.bottom <= other.bottom + 0.5
+                    && (other.bottom - other.top) > (candidate.bottom - candidate.top) + 0.5;
+                let distance = (candidate.baseline - other.baseline).abs();
+                let limit = 0.6 * candidate.font_size.max(other.font_size);
+                if contained && distance <= limit {
+                    target = Some(other_index);
+                    break;
+                }
+            }
+            if let Some(other_index) = target {
+                let moved = rows.remove(index);
+                let other_index = if other_index > index {
+                    other_index - 1
+                } else {
+                    other_index
+                };
+                let row = &mut rows[other_index];
+                row.top = row.top.min(moved.top);
+                row.bottom = row.bottom.max(moved.bottom);
+                row.baseline_sum += moved.baseline_sum;
+                row.font_size = row.font_size.max(moved.font_size);
+                row.glyphs.extend(moved.glyphs);
+                row.baseline = row.baseline_sum / row.glyphs.len() as f64;
+                continue 'outer;
+            }
+        }
+        break;
+    }
+}
+
+fn lines_from_rows(
+    chars: &[PdfChar],
+    rows: Vec<Row>,
+    gutters: Option<Vec<(f64, f64)>>,
+) -> Vec<TextLine> {
+    // Rotated glyphs (margin stamps, vertical table headers) belong to tables
+    // or are ignored like the native engine does. They still act as barriers
+    // in the content order so spaces adjacent to them never associate with
+    // horizontal glyphs.
+    let is_space: Vec<bool> = chars
+        .iter()
+        .map(|ch| !ch.rotated && is_space_char(ch))
+        .collect();
+    let total = chars.len();
+    let mut prev_non_space: Vec<Option<usize>> = vec![None; total];
+    let mut next_non_space: Vec<Option<usize>> = vec![None; total];
+    let mut last_visible: Option<usize> = None;
+    for (index, &space) in is_space.iter().enumerate() {
+        prev_non_space[index] = last_visible;
+        if !space {
+            last_visible = Some(index);
+        }
+    }
+    let mut next_visible: Option<usize> = None;
+    for index in (0..total).rev() {
+        next_non_space[index] = next_visible;
+        if !is_space[index] {
+            next_visible = Some(index);
+        }
+    }
+    // Each maximal run of spaces marks the pair of visible characters around
+    // it in text-page order.
+    let mut space_pairs: HashSet<(usize, usize)> = HashSet::new();
+    for index in 0..total {
+        if !is_space[index] || (index > 0 && is_space[index - 1]) {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (prev_non_space[index], next_non_space[index]) {
+            space_pairs.insert((a.min(b), a.max(b)));
         }
     }
 
     let mut lines = Vec::new();
     for mut row in rows {
-        let row_spaces: Vec<&SpaceMarker> = spaces
-            .iter()
-            .filter(|marker| marker_in_row(marker, row.top, row.bottom))
-            .collect();
         row.glyphs.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+        let use_markers = row
+            .glyphs
+            .windows(2)
+            .any(|pair| gap_has_space_marker(&pair[0], &pair[1], &space_pairs));
         let mut segments: Vec<Vec<&Glyph>> = Vec::new();
         for glyph in &row.glyphs {
             if let Some(segment) = segments.last_mut() {
                 let prev = *segment.last().expect("segment is never empty");
                 let gap = glyph.bbox[0] - prev.bbox[2];
-                let split_gap =
-                    SPLIT_MIN_GAP.max(SPLIT_FONT_FACTOR * prev.font_size.max(glyph.font_size));
-                if gap > split_gap {
+                let split = match &gutters {
+                    // With a full page of rows, only persistent column
+                    // gutters split lines; justified text can stretch a word
+                    // gap to any width (the arctic book reaches ~50pt).
+                    Some(gutters) => gutters.iter().any(|&(g0, g1)| {
+                        let center = (g0 + g1) / 2.0;
+                        prev.bbox[2] <= center
+                            && glyph.bbox[0] >= center
+                            && gap > (0.8 * (g1 - g0)).max(4.0)
+                    }),
+                    None => {
+                        gap > SPLIT_MIN_GAP
+                            .max(SPLIT_FONT_FACTOR * prev.font_size.max(glyph.font_size))
+                    }
+                };
+                if split {
                     segments.push(vec![glyph]);
                     continue;
                 }
@@ -463,7 +775,7 @@ pub fn lines_from_chars(chars: &[PdfChar]) -> Vec<TextLine> {
             }
         }
         for segment in segments {
-            if let Some(line) = line_from_segment(&segment, &row_spaces) {
+            if let Some(line) = line_from_segment(&segment, &space_pairs, use_markers) {
                 lines.push(line);
             }
         }

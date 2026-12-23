@@ -21,6 +21,16 @@ jobs:
           key: unidoc-models-${{ hashFiles('models/manifest.json') }}
       - name: Fetch verified OCR models
         run: python scripts/fetch_models.py --out models
+      - name: Fetch ONNX Runtime
+        shell: pwsh
+        run: |
+          $version = "1.31.0"
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$version/onnxruntime-win-x64-$version.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\ort.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\ort.zip" -DestinationPath "$env:RUNNER_TEMP\ort" -Force
+          $lib = "$env:RUNNER_TEMP\ort\onnxruntime-win-x64-$version\lib"
+          "ORT_DYLIB_PATH=$lib\onnxruntime.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $lib | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

@@ -11,6 +11,7 @@ fn ch(text: &str, x: f64, top: f64, size: f64, font: &str) -> PdfChar {
         italic: false,
         underline: false,
         color: "#000000".into(),
+        rotated: false,
     }
 }
 
@@ -141,6 +142,167 @@ fn tight_glyph_boxes_do_not_insert_spaces_inside_decimal_tokens() {
     let lines = lines_from_chars(&[one, dot, seven, m]);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].text, "1.7M");
+}
+
+#[test]
+fn tight_leading_two_column_lines_stay_separate() {
+    // Tight glyph boxes (PDFium FPDFText_GetCharBox) at 10pt type with 11.9pt
+    // leading: the left column's descender touches the right column's
+    // ascender, and the columns' baselines are offset by ~3pt. Lines must not
+    // cascade into one row, and the column gutter (22.8pt) must split.
+    let glyph = |text: &str, x0: f64, top: f64, bottom: f64| {
+        let mut c = ch(text, x0, top, 10.0, "Helvetica");
+        c.bbox = [x0, top, x0 + 4.0, bottom];
+        c
+    };
+    let chars = vec![
+        glyph("I", 50.0, 208.47, 215.06),
+        glyph("n", 54.0, 210.48, 215.06),
+        glyph("p", 58.0, 210.48, 217.21),
+        glyph("R", 309.0, 217.35, 224.09),
+        glyph("e", 313.0, 219.37, 224.21),
+        glyph("i", 50.0, 220.21, 227.02),
+        glyph("n", 54.0, 222.44, 227.02),
+        glyph("[", 309.0, 229.44, 237.58),
+        glyph("1", 313.0, 229.31, 236.04),
+    ];
+    let lines = lines_from_chars(&chars);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let mut texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, vec!["Inp", "Re", "[1", "in"]);
+    for line in &lines {
+        let width = line.bbox[2] - line.bbox[0];
+        assert!(width < 100.0, "line spans both columns: {line:?}");
+    }
+}
+
+#[test]
+fn unmapped_flat_glyph_maps_to_hyphen() {
+    for raw in ["\u{fffe}", "\u{2}"] {
+        let mut hyphen = ch(raw, 283.5, 287.1, 10.0, "Helvetica");
+        hyphen.bbox = [283.5, 287.1, 285.9, 287.73];
+        let lines = lines_from_chars(&[hyphen]);
+        assert_eq!(lines.len(), 1, "raw={raw:?}");
+        assert_eq!(lines[0].text, "-", "raw={raw:?}");
+    }
+}
+
+#[test]
+fn synthetic_space_inside_wide_next_glyph_is_kept() {
+    // PDFium synthetic space at 162.0 sits inside the tight box of "f"
+    // (160.5-166.2) after a wide "g" (154.1-158.8); content order says it
+    // belongs between "g" and "f".
+    let mut g = ch("g", 154.1, 261.34, 10.0, "Helvetica");
+    g.bbox = [154.1, 261.34, 158.8, 267.78];
+    let mut space = ch(" ", 162.0, 265.73, 10.0, "Helvetica");
+    space.bbox = [162.0, 265.73, 162.0, 265.73];
+    let mut f = ch("f", 160.5, 258.98, 10.0, "Helvetica");
+    f.bbox = [160.5, 258.98, 166.2, 267.79];
+    let mut r = ch("r", 165.2, 261.34, 10.0, "Helvetica");
+    r.bbox = [165.2, 261.34, 168.9, 265.73];
+    let lines = lines_from_chars(&[g, space, f, r]);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "g fr");
+}
+
+#[test]
+fn space_marker_inside_previous_glyph_follows_content_order() {
+    // "наличия постоянного" in the arctic PDF (10pt text matrix scaled font):
+    // PDFium places the synthetic space box at x=134.9, inside the "я" box
+    // (134.4-139.7), while the content order is "я", space, "п".
+    let mut i = ch("и", 128.2, 77.24, 10.0, "Helvetica");
+    i.bbox = [128.2, 77.24, 134.1, 82.68];
+    let mut ya = ch("я", 134.4, 77.24, 10.0, "Helvetica");
+    ya.bbox = [134.4, 77.24, 139.7, 82.68];
+    let mut space = ch(" ", 134.9, 82.68, 10.0, "Helvetica");
+    space.bbox = [134.9, 82.68, 134.9, 82.68];
+    let mut p = ch("п", 144.1, 77.24, 10.0, "Helvetica");
+    p.bbox = [144.1, 77.24, 150.0, 82.68];
+    let lines = lines_from_chars(&[i, ya, space, p]);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "ия п");
+}
+
+#[test]
+fn rotated_chars_are_ignored_by_horizontal_lines() {
+    let mut stamp = ch("2", 18.5, 239.8, 20.0, "Helvetica");
+    stamp.bbox = [18.5, 239.8, 32.0, 248.5];
+    stamp.rotated = true;
+    let mut body = ch("D", 62.0, 247.3, 10.0, "Helvetica");
+    body.bbox = [62.0, 247.3, 69.0, 253.8];
+    let lines = lines_from_chars(&[stamp, body]);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "D");
+}
+
+#[test]
+fn splits_columns_at_a_22pt_gutter() {
+    // Two 48pt columns repeated over 8 rows with a 22.8pt empty gutter: the
+    // gutter is detected from glyph-centre density and every row splits there.
+    let mut chars = Vec::new();
+    for row in 0..8 {
+        let top = 100.0 + row as f64 * 20.0;
+        for (letter, x) in [('A', 50.0), ('B', 120.8)] {
+            for i in 0..48 {
+                let x0 = x + i as f64;
+                let mut glyph = ch(&letter.to_string(), x0, top, 10.0, "Helvetica");
+                glyph.bbox = [x0, top, x0 + 1.0, top + 7.0];
+                chars.push(glyph);
+            }
+        }
+    }
+    let lines = lines_from_chars(&chars);
+    assert_eq!(lines.len(), 16);
+    let left: String = std::iter::repeat_n('A', 48).collect();
+    let right: String = std::iter::repeat_n('B', 48).collect();
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    assert!(texts
+        .chunks(2)
+        .all(|pair| pair == [left.as_str(), right.as_str()]));
+}
+
+#[test]
+fn justified_word_gaps_are_not_column_gutters() {
+    // Six full-width rows with 30pt word gaps (12pt type, as in the arctic
+    // book) whose gap positions alternate between rows: no persistent empty
+    // strip exists, so the rows must not be split.
+    let mut chars = Vec::new();
+    let add_word = |chars: &mut Vec<PdfChar>, start: f64, count: usize, top: f64| {
+        for j in 0..count {
+            let x0 = start + j as f64 * 5.0;
+            let mut glyph = ch("a", x0, top, 12.0, "Helvetica");
+            glyph.bbox = [x0, top, x0 + 4.0, top + 8.5];
+            chars.push(glyph);
+        }
+    };
+    for row in 0..6usize {
+        let top = 100.0 + row as f64 * 24.0;
+        if row % 2 == 0 {
+            add_word(&mut chars, 50.0, 21, top); // ends 154
+            add_word(&mut chars, 184.0, 31, top); // gap 30pt, ends 338
+        } else {
+            add_word(&mut chars, 50.0, 27, top); // ends 184
+            add_word(&mut chars, 214.0, 24, top); // gap 30pt, ends 333
+        }
+    }
+    let lines = lines_from_chars(&chars);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    let expected = format!("{} {}", "a".repeat(21), "a".repeat(31));
+    assert_eq!(lines[0].text, expected);
+}
+
+#[test]
+fn fallback_splits_single_row_at_wide_gaps() {
+    // A page too short for gutter detection still splits far-apart fields.
+    let mut a = ch("A", 50.0, 50.0, 10.0, "Helvetica");
+    a.bbox = [50.0, 50.0, 56.0, 57.0];
+    let mut b = ch("B", 300.0, 50.0, 10.0, "Helvetica");
+    b.bbox = [300.0, 50.0, 306.0, 57.0];
+    let lines = lines_from_chars(&[a, b]);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].text, "A");
+    assert_eq!(lines[1].text, "B");
 }
 
 #[test]

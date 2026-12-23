@@ -16,13 +16,19 @@ use unidoc_model::BBox;
 use crate::classify::Classifier;
 use crate::detect::{DetBox, Detector};
 use crate::models::{load_and_verify, read_dict_lines};
-use crate::recognize::Recognizer;
+use crate::recognize::{is_cyrillic_char, Recognizer};
 use crate::OcrError;
 
 /// Long side of the thumbnail used to estimate page orientation.
 const ORIENTATION_THUMB_SIDE: u32 = 640;
 /// Maximum page orientation correction, in degrees clockwise.
 const ROTATIONS: [u32; 4] = [0, 90, 180, 270];
+/// Upright recognition below this confidence is retried on the 180°-rotated
+/// crop, so genuinely upside-down lines are still read without trusting the
+/// line orientation classifier on upright crops.
+const LINE_FLIP_RETRY_CONFIDENCE: f32 = 0.5;
+/// Margin by which the 180°-rotated result must beat the upright one.
+const LINE_FLIP_MARGIN: f32 = 0.1;
 
 /// One recognized text line, in pixel coordinates of the input image
 /// (top-left origin).
@@ -50,10 +56,33 @@ pub struct OcrEngine {
     recognizers: Vec<Recognizer>,
 }
 
+/// Locate the ONNX Runtime shared library: `ORT_DYLIB_PATH`, or the
+/// platform library file next to the executable (packaged layout). With the
+/// `load-dynamic` feature ONNX Runtime is loaded on the first OCR call, so
+/// digital PDFs never pay the runtime load cost at process start.
+fn onnxruntime_library_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("ORT_DYLIB_PATH").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    let name = format!(
+        "{}onnxruntime{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidate = exe_dir.join(&name);
+    candidate.is_file().then_some(candidate)
+}
+
 fn environment() -> Result<&'static Environment, OcrError> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     ENV.get_or_init(|| {
-        ort::init()
+        let path = onnxruntime_library_path().ok_or_else(|| {
+            "ONNX Runtime library not found: place onnxruntime.dll next to the executable or set ORT_DYLIB_PATH"
+                .to_string()
+        })?;
+        ort::init_from(&path)
+            .map_err(|err| format!("cannot load ONNX Runtime from {}: {err}", path.display()))?
             .with_name("unidoc-ocr")
             .build()
             .map_err(|err| err.to_string())
@@ -255,30 +284,29 @@ impl OcrEngine {
                 continue;
             }
 
-            // Step 3: crop with a 2% padding, fix 180° line orientation.
-            let Some(mut crop) = crop_box(&upright, b, up_w, up_h) else {
+            // Step 3: crop with a 2% padding.
+            let Some(crop) = crop_box(&upright, b, up_w, up_h) else {
                 continue;
             };
-            if self.cls.needs_rotate_180(&crop)? {
-                crop = imageops::rotate180(&crop);
-            }
 
-            // Step 4: run every recognizer, keep the most confident non-empty
-            // alphanumeric result.
-            let mut best: Option<(String, f32)> = None;
-            for rec in &self.recognizers {
-                let (text, conf) = rec.recognize(&crop)?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
-                    continue;
-                }
-                let conf = conf.clamp(0.0, 1.0);
-                let better = match &best {
-                    None => true,
-                    Some((_, best_conf)) => conf > *best_conf,
-                };
-                if better {
-                    best = Some((trimmed.to_string(), conf));
+            // Step 4: run every recognizer and pick the most plausible result.
+            // The line orientation classifier is not used per line: long
+            // Cyrillic lines are often misclassified as upside down and then
+            // dropped; a low-confidence upright result is retried on the
+            // 180°-rotated crop instead.
+            let mut best = self.recognize_candidates(&crop)?;
+            if best
+                .as_ref()
+                .is_none_or(|(_, conf)| *conf < LINE_FLIP_RETRY_CONFIDENCE)
+            {
+                let flipped = imageops::rotate180(&crop);
+                if let Some(alt) = self.recognize_candidates(&flipped)? {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, conf)| alt.1 > *conf + LINE_FLIP_MARGIN)
+                    {
+                        best = Some(alt);
+                    }
                 }
             }
             let Some((text, confidence)) = best else {
@@ -316,6 +344,65 @@ impl OcrEngine {
         }
         Ok(lines)
     }
+
+    /// Run every recognizer on one crop and select the most plausible result.
+    fn recognize_candidates(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
+        let mut candidates: Vec<(bool, String, f32)> = Vec::with_capacity(self.recognizers.len());
+        for rec in &self.recognizers {
+            let (text, confidence) = rec.recognize(crop)?;
+            candidates.push((rec.is_cyrillic_primary(), text, confidence.clamp(0.0, 1.0)));
+        }
+        Ok(select_candidate(&candidates))
+    }
+}
+
+fn has_cyrillic(text: &str) -> bool {
+    text.chars().any(is_cyrillic_char)
+}
+
+fn is_valid_candidate(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric)
+}
+
+/// Select the most plausible recognizer output for one crop.
+///
+/// Mean CTC confidence alone is a poor selector between the Cyrillic and
+/// Latin models: the Cyrillic model scores Latin/digit crops highly while
+/// dropping spaces ("5 828" -> "5828"), and the Latin model reads short
+/// Cyrillic words as lookalike Latin text ("Москва" -> "Moc"). Prefer text
+/// that contains Cyrillic letters when any recognizer found them, then prefer
+/// the recognizer whose dictionary matches the text's script, and only then
+/// the highest confidence.
+fn select_candidate(candidates: &[(bool, String, f32)]) -> Option<(String, f32)> {
+    let mut valid: Vec<&(bool, String, f32)> = candidates
+        .iter()
+        .filter(|(_, text, _)| is_valid_candidate(text))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let cyrillic_text = valid.iter().any(|(_, text, _)| has_cyrillic(text));
+    let matching: Vec<&(bool, String, f32)> = valid
+        .iter()
+        .copied()
+        .filter(|(primary_cyrillic, text, _)| {
+            if cyrillic_text {
+                has_cyrillic(text) && *primary_cyrillic
+            } else {
+                !*primary_cyrillic
+            }
+        })
+        .collect();
+    if !matching.is_empty() {
+        valid = matching;
+    } else if cyrillic_text {
+        valid.retain(|(_, text, _)| has_cyrillic(text));
+    }
+    valid
+        .into_iter()
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(_, text, confidence)| (text.trim().to_string(), *confidence))
 }
 
 /// Clamp a detection box to the image and crop it with 2% padding.
@@ -394,6 +481,46 @@ mod tests {
             assert!((x - 42.0).abs() < 1e-6, "rot {rot}: x={x}");
             assert!((y - 17.0).abs() < 1e-6, "rot {rot}: y={y}");
         }
+    }
+
+    #[test]
+    fn select_candidate_prefers_cyrillic_text_over_lookalike_latin() {
+        // The Latin recognizer is more confident but reads Cyrillic as "Moc".
+        let candidates = vec![
+            (true, "Москва".to_string(), 0.804),
+            (false, "Moc".to_string(), 0.925),
+        ];
+        let picked = select_candidate(&candidates).unwrap();
+        assert_eq!(picked.0, "Москва");
+        // Both recognizers seeing Cyrillic: the Cyrillic model wins.
+        let noisy = vec![
+            (true, "права человека".to_string(), 0.98),
+            (false, "з".to_string(), 0.99),
+        ];
+        assert_eq!(select_candidate(&noisy).unwrap().0, "права человека");
+    }
+
+    #[test]
+    fn select_candidate_prefers_latin_model_for_latin_and_digits() {
+        // Pure digits: the Latin model keeps the space, the Cyrillic one drops it.
+        let digits = vec![
+            (true, "5828".to_string(), 0.999),
+            (false, "5 828".to_string(), 0.998),
+        ];
+        assert_eq!(select_candidate(&digits).unwrap().0, "5 828");
+        let words = vec![
+            (true, "All figures".to_string(), 0.99),
+            (false, "All figures".to_string(), 0.98),
+        ];
+        let picked = select_candidate(&words).unwrap();
+        assert_eq!(picked.0, "All figures");
+        assert!((picked.1 - 0.98).abs() < 1e-5);
+        // Empty and punctuation-only candidates are rejected.
+        let garbage = vec![
+            (true, "   ".to_string(), 0.99),
+            (false, "...".to_string(), 0.95),
+        ];
+        assert!(select_candidate(&garbage).is_none());
     }
 
     #[test]

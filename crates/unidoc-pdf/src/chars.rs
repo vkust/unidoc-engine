@@ -29,6 +29,11 @@ pub struct PdfChar {
     pub underline: bool,
     /// Fill colour as `#RRGGBB` (uppercase hex); black when unavailable.
     pub color: String,
+    /// True when the character's text matrix is rotated away from horizontal
+    /// (for example a vertical margin stamp or a rotated table header). Such
+    /// glyphs are kept for table cell extraction but must not join horizontal
+    /// text lines.
+    pub rotated: bool,
 }
 
 impl From<PdfChar> for TextRun {
@@ -78,9 +83,20 @@ pub(crate) fn extract_chars(
         let bottom = page_height - rect.bottom().value as f64;
 
         let font_name = ch.font_name();
-        let font_size = ch.unscaled_font_size().value as f64;
+        let matrix = ch.matrix().ok();
+        // `unscaled_font_size` is in text space; PDFs that scale the text
+        // matrix (for example this book's 1pt font scaled by 10) report 1.0
+        // there, so multiply by the matrix scale to get the rendered size.
+        let scale = matrix
+            .map(|matrix| f64::from(matrix.a()).hypot(f64::from(matrix.b())))
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        let font_size = ch.unscaled_font_size().value as f64 * scale;
         let bold = is_bold(&ch, &font_name);
         let italic = is_italic(&ch, &font_name);
+        let rotated = matrix
+            .map(|matrix| matrix.b().abs() > 0.05 || matrix.c().abs() > 0.05)
+            .unwrap_or(false);
 
         result.push(PdfChar {
             text: unicode.to_string(),
@@ -91,6 +107,7 @@ pub(crate) fn extract_chars(
             italic,
             underline: false,
             color: fill_color(&ch),
+            rotated,
         });
     }
 
@@ -213,6 +230,7 @@ mod tests {
             italic: false,
             underline: false,
             color: "#112233".to_string(),
+            rotated: false,
         };
         let run: TextRun = ch.into();
         assert_eq!(run.text, "A");

@@ -11,11 +11,28 @@
 use image::RgbImage;
 use unidoc_model::{BBox, Block, TextLine, TextRun};
 
-use crate::blocks::classify_lines;
+use crate::blocks::{body_size, classify_lines};
 use crate::columns::reading_order;
 
 /// Font name reported for OCR lines (the rendered font is unknown).
 const FONT_NAME: &str = "Arial";
+/// Two OCR boxes belong to the same visual line when their vertical overlap
+/// is at least this share of the smaller box height. Detector boxes of the
+/// same line jitter vertically by a few pixels, while consecutive text lines
+/// overlap by far less than half a line height.
+const MERGE_VERTICAL_OVERLAP: f64 = 0.5;
+/// Maximum horizontal gap between two boxes of one visual line, relative to
+/// the smaller box height, for merging them into a single line. Adjacent
+/// fragments of one line are separated by a space or punctuation, while
+/// table columns and page columns leave a wider gutter.
+const MERGE_GAP_RATIO: f64 = 0.8;
+/// Relative tolerance around the page body size within which estimated OCR
+/// line sizes are snapped to the body size. Detection box heights (and thus
+/// height-derived size estimates) of same-font lines vary by up to ~15%;
+/// without snapping, paragraph grouping splits at random lines and reading
+/// order puts the orphaned line after the whole paragraph. Headings are
+/// larger than this band or bold.
+const BODY_SIZE_SNAP_TOLERANCE: f64 = 0.25;
 
 /// Luma below which a pixel counts as dark ink (same threshold as
 /// `ocr_layout.py::_style_stats`).
@@ -389,21 +406,156 @@ pub fn estimate_line_style(image: &RgbImage, pixel_bbox: BBox, map: &RectMap) ->
     build_line_style(image, pixel_bbox, map, stats, BOLD_THRESHOLD)
 }
 
-/// Build styled logical blocks in reading order from OCR text lines.
+/// Union of two pixel-space boxes.
+fn union_bbox(a: BBox, b: BBox) -> BBox {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Whether two OCR boxes sit on the same visual line and are adjacent enough
+/// to be fragments of one detected line (split by the detector at wide
+/// spaces or punctuation). Vertical overlap must be substantial and the
+/// horizontal gap no wider than [`MERGE_GAP_RATIO`] of the smaller height.
+fn boxes_form_one_line(a: BBox, b: BBox) -> bool {
+    let height_a = (a[3] - a[1]).max(0.0);
+    let height_b = (b[3] - b[1]).max(0.0);
+    if height_a <= 0.0 || height_b <= 0.0 {
+        return false;
+    }
+    let overlap = a[3].min(b[3]) - a[1].max(b[1]);
+    if overlap < MERGE_VERTICAL_OVERLAP * height_a.min(height_b) {
+        return false;
+    }
+    let gap = (b[0] - a[2]).max(a[0] - b[2]).max(0.0);
+    gap <= MERGE_GAP_RATIO * height_a.min(height_b)
+}
+
+/// Join the text of two boxes of one visual line. A trailing hyphen (word
+/// break inside the line) joins without a space, everything else with one.
+fn join_line_text(left: &str, right: &str) -> String {
+    let left = left.trim_end();
+    let right = right.trim_start();
+    if left.is_empty() {
+        return right.to_string();
+    }
+    if right.is_empty() {
+        return left.to_string();
+    }
+    if left.ends_with(['-', '\u{2010}', '\u{2011}', '\u{00AD}']) {
+        format!("{left}{right}")
+    } else {
+        format!("{left} {right}")
+    }
+}
+
+/// Merge OCR boxes that are fragments of the same visual line.
 ///
-/// Each line is measured and styled from its pixel crop (bold threshold
-/// adapted to the page's erosion-ratio baseline, as in `ocr_layout.py`),
-/// mapped into page points and wrapped into a single-run [`TextLine`]. Lines
-/// are then grouped by [`classify_lines`] (heading sizes, paragraph merging,
-/// list markers) and reordered by [`reading_order`]. All returned blocks are
-/// logical, with `ocr_line = false`.
-pub fn ocr_blocks(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<Block> {
-    let mut prepared: Vec<(&OcrLineInput, Option<CropStats>)> = Vec::with_capacity(lines.len());
-    let mut e1_values: Vec<f64> = Vec::new();
-    for line in lines {
-        if line.text.trim().is_empty() {
-            continue;
+/// The text detector sometimes splits one printed line into several boxes
+/// (at wide spaces, punctuation or small gaps). Leaving them as separate
+/// lines lets paragraph grouping attach a right-hand fragment to an earlier
+/// block and `reading_order` then emits the line out of sequence. Groups are
+/// formed transitively (any two groups of one line with a small gap merge),
+/// ordered left to right, and the merged lines are returned top to bottom.
+pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
+    let mut order: Vec<usize> = (0..lines.len())
+        .filter(|&index| !lines[index].text.trim().is_empty())
+        .collect();
+    order.sort_by(|&a, &b| {
+        lines[a].bbox[1]
+            .total_cmp(&lines[b].bbox[1])
+            .then_with(|| lines[a].bbox[0].total_cmp(&lines[b].bbox[0]))
+    });
+    let mut groups: Vec<Vec<usize>> = order.iter().map(|&index| vec![index]).collect();
+    let mut bboxes: Vec<BBox> = order.iter().map(|&index| lines[index].bbox).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..groups.len() {
+            if groups[i].is_empty() {
+                continue;
+            }
+            for j in (i + 1)..groups.len() {
+                if groups[j].is_empty() {
+                    continue;
+                }
+                if boxes_form_one_line(bboxes[i], bboxes[j]) {
+                    let members = std::mem::take(&mut groups[j]);
+                    groups[i].extend(members);
+                    bboxes[i] = union_bbox(bboxes[i], bboxes[j]);
+                    changed = true;
+                }
+            }
         }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut merged: Vec<OcrLineInput> = Vec::new();
+    for (members, bbox) in groups
+        .into_iter()
+        .zip(bboxes)
+        .filter(|(m, _)| !m.is_empty())
+    {
+        let mut members = members;
+        members.sort_by(|&a, &b| lines[a].bbox[0].total_cmp(&lines[b].bbox[0]));
+        let first = &lines[members[0]];
+        let mut text = String::new();
+        let mut confidence = 0.0_f64;
+        let mut weight = 0usize;
+        let mut quad = first.quad;
+        if members.len() > 1 {
+            quad = [
+                [bbox[0], bbox[1]],
+                [bbox[2], bbox[1]],
+                [bbox[2], bbox[3]],
+                [bbox[0], bbox[3]],
+            ];
+        }
+        for &index in &members {
+            let line = &lines[index];
+            text = join_line_text(&text, &line.text);
+            let chars = line.text.chars().count().max(1);
+            confidence += f64::from(line.confidence) * chars as f64;
+            weight += chars;
+        }
+        merged.push(OcrLineInput {
+            text,
+            bbox,
+            quad,
+            angle: first.angle,
+            confidence: if weight > 0 {
+                (confidence / weight as f64) as f32
+            } else {
+                first.confidence
+            },
+        });
+    }
+    merged.sort_by(|a, b| {
+        a.bbox[1]
+            .total_cmp(&b.bbox[1])
+            .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
+    });
+    merged
+}
+
+/// Measure and map OCR text lines into styled page-space [`TextLine`]s.
+///
+/// Boxes of one visual line are merged first ([`merge_ocr_lines`]). Each line
+/// is measured and styled from its pixel crop (bold threshold adapted to the
+/// page's erosion-ratio baseline, as in `ocr_layout.py`), mapped into page
+/// points and wrapped into a single-run [`TextLine`]. Estimated sizes within
+/// ±25% of the page body size are snapped to the body size so paragraph
+/// grouping does not split same-font lines at detection-height noise. Lines
+/// keep their input order; [`ocr_blocks`] groups them into logical blocks.
+pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<TextLine> {
+    let merged = merge_ocr_lines(lines);
+    let mut prepared: Vec<(&OcrLineInput, Option<CropStats>)> = Vec::with_capacity(merged.len());
+    let mut e1_values: Vec<f64> = Vec::new();
+    for line in &merged {
         let stats = measure_crop(ctx.image, line.bbox);
         if let Some(e1) = stats.as_ref().and_then(|value| value.e1) {
             e1_values.push(e1);
@@ -435,6 +587,28 @@ pub fn ocr_blocks(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<Blo
             runs: vec![run],
         });
     }
+    let body = body_size(&text_lines);
+    if body > 0.0 {
+        for line in &mut text_lines {
+            if (line.font_size - body).abs() <= body * BODY_SIZE_SNAP_TOLERANCE {
+                line.font_size = body;
+                for run in &mut line.runs {
+                    run.font_size = body;
+                }
+            }
+        }
+    }
+    text_lines
+}
+
+/// Build styled logical blocks in reading order from OCR text lines.
+///
+/// Lines are measured and mapped by [`ocr_text_lines`], then grouped by
+/// [`classify_lines`] (heading sizes, paragraph merging, list markers) and
+/// reordered by [`reading_order`]. All returned blocks are logical, with
+/// `ocr_line = false`.
+pub fn ocr_blocks(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<Block> {
+    let text_lines = ocr_text_lines(lines, ctx);
     let blocks = classify_lines(&text_lines, ctx.page_width, ctx.page_height);
     let mut ordered = reading_order(blocks, ctx.page_width);
     for block in &mut ordered {
@@ -522,5 +696,75 @@ mod tests {
             estimate_line_style(&image, [10.0, 10.0, 20.0, 20.0], &map).color,
             "#000000"
         );
+    }
+
+    fn ocr_input(text: &str, bbox: BBox) -> OcrLineInput {
+        OcrLineInput {
+            text: text.to_string(),
+            bbox,
+            quad: [
+                [bbox[0], bbox[1]],
+                [bbox[2], bbox[1]],
+                [bbox[2], bbox[3]],
+                [bbox[0], bbox[3]],
+            ],
+            angle: 0.0,
+            confidence: 0.9,
+        }
+    }
+
+    #[test]
+    fn merge_ocr_lines_joins_line_fragments_in_left_to_right_order() {
+        // Fragments of one line arrive in a jittered top order; joining is
+        // transitive across the small gaps between them.
+        let lines = vec![
+            ocr_input("заседаниях,", [205.0, 178.0, 319.0, 192.0]),
+            ocr_input("137–167-M", [122.0, 179.0, 175.0, 191.0]),
+            ocr_input("состоявшихся,", [320.0, 179.5, 389.0, 191.5]),
+            ocr_input("И", [178.0, 180.0, 205.0, 191.0]),
+            ocr_input("соответственно,", [397.0, 179.0, 475.0, 191.0]),
+            // Next line below must stay separate.
+            ocr_input("30 сентября — 18 октября", [122.0, 190.0, 475.0, 204.0]),
+        ];
+        let merged = merge_ocr_lines(&lines);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0].text,
+            "137–167-M И заседаниях, состоявшихся, соответственно,"
+        );
+        assert_eq!(
+            merged[0].bbox,
+            [122.0, 178.0, 475.0, 192.0],
+            "merged bbox is the union of its fragments"
+        );
+        assert_eq!(merged[1].text, "30 сентября — 18 октября");
+    }
+
+    #[test]
+    fn merge_ocr_lines_keeps_columns_and_table_cells_separate() {
+        // Wide horizontal gap: separate columns on the same baseline.
+        let columns = vec![
+            ocr_input("Left column", [50.0, 100.0, 200.0, 115.0]),
+            ocr_input("Right column", [320.0, 100.0, 480.0, 115.0]),
+        ];
+        let merged = merge_ocr_lines(&columns);
+        assert_eq!(merged.len(), 2);
+        // Table cells close enough vertically but far apart horizontally.
+        let cells = vec![
+            ocr_input("A", [50.0, 200.0, 90.0, 214.0]),
+            ocr_input("123", [160.0, 200.0, 200.0, 214.0]),
+        ];
+        assert_eq!(merge_ocr_lines(&cells).len(), 2);
+    }
+
+    #[test]
+    fn merge_ocr_lines_hyphenated_fragments_join_without_space() {
+        let lines = vec![
+            ocr_input("международ-", [100.0, 50.0, 220.0, 64.0]),
+            ocr_input("ный билль", [222.0, 50.0, 320.0, 64.0]),
+        ];
+        let merged = merge_ocr_lines(&lines);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "международ-ный билль");
     }
 }

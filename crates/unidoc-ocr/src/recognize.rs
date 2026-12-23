@@ -31,6 +31,9 @@ pub(crate) struct Recognizer {
     dict: Vec<String>,
     /// Output class count reported by the model at load time, if static.
     classes: Option<usize>,
+    /// Whether the dictionary's letters are mostly Cyrillic (as opposed to
+    /// Latin). Used to pick the recognizer whose script matches the text.
+    primary_cyrillic: bool,
 }
 
 impl Recognizer {
@@ -74,12 +77,21 @@ impl Recognizer {
             // inference time.
             None => dict.push(" ".to_string()),
         }
+        let (cyrillic_letters, latin_letters) = dict_letter_scripts(&dict);
         Ok(Self {
             name,
             session: Mutex::new(session),
             dict,
             classes,
+            primary_cyrillic: cyrillic_letters > latin_letters,
         })
+    }
+
+    /// Whether this recognizer is the Cyrillic-script model (its dictionary
+    /// contains mostly Cyrillic letters). The Latin model is preferred for
+    /// pure Latin/digit crops, the Cyrillic model for Cyrillic text.
+    pub(crate) fn is_cyrillic_primary(&self) -> bool {
+        self.primary_cyrillic
     }
 
     /// Recognize one line crop; returns `(text, mean confidence)`.
@@ -225,12 +237,61 @@ pub fn ctc_decode(logits: &[Vec<f32>], dict: &[String]) -> (String, f32) {
     (text, confidence)
 }
 
+/// Whether `ch` is a Cyrillic letter (basic block, supplement, extended-A/B
+/// and extended-C ranges).
+pub(crate) fn is_cyrillic_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F
+    )
+}
+
+/// Whether `ch` is a Latin letter (basic, Latin-1, extended-A/B, additions
+/// and ligatures).
+fn is_latin_char(ch: char) -> bool {
+    ch.is_alphabetic()
+        && matches!(
+            ch as u32,
+            0x0041..=0x005A
+                | 0x0061..=0x007A
+                | 0x00C0..=0x024F
+                | 0x1E00..=0x1EFF
+                | 0xFB00..=0xFB06
+        )
+}
+
+/// Count Cyrillic and Latin letters among dictionary entries. Other scripts
+/// (the Cyrillic dictionary also carries Greek letters) are ignored.
+fn dict_letter_scripts(dict: &[String]) -> (usize, usize) {
+    let mut cyrillic = 0usize;
+    let mut latin = 0usize;
+    for entry in dict {
+        for ch in entry.chars() {
+            if is_cyrillic_char(ch) {
+                cyrillic += 1;
+            } else if is_latin_char(ch) {
+                latin += 1;
+            }
+        }
+    }
+    (cyrillic, latin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn dict(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn dict_letter_scripts_separates_cyrillic_from_latin_letters() {
+        let cyr = dict(&["", "А", "б", "A", "1", " ", "é", "α"]);
+        assert_eq!(dict_letter_scripts(&cyr), (2, 2));
+        let sample = dict(&["А", "Б", "В", "A", "α"]);
+        assert!(dict_letter_scripts(&sample).0 > dict_letter_scripts(&sample).1);
+        assert!(is_cyrillic_char('Ж') && !is_cyrillic_char('A'));
     }
 
     #[test]

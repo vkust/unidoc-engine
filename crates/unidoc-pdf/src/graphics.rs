@@ -8,8 +8,8 @@
 //! geometry.
 
 use pdfium_render::prelude::{
-    PdfColor, PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPathFillMode,
-    PdfPathSegmentType, PdfPathSegments,
+    PdfColor, PdfMatrix, PdfPage, PdfPageObject, PdfPageObjectCommon, PdfPageObjectsCommon,
+    PdfPagePathObject, PdfPathFillMode, PdfPathSegmentType, PdfPathSegments,
 };
 use unidoc_model::BBox;
 
@@ -116,100 +116,144 @@ impl SubPath {
 pub(crate) fn extract_graphics(page: &PdfPage<'_>) -> Result<Vec<GraphicPrimitive>, PdfError> {
     let page_height = page.height().value as f64;
     let mut primitives = Vec::new();
+    let objects: Vec<PdfPageObject<'_>> = page.objects().iter().collect();
+    collect_object_graphics(&objects, None, page_height, &mut primitives, 0)?;
+    Ok(primitives)
+}
 
-    for object in page.objects().iter() {
-        let Some(path) = object.as_path_object() else {
-            continue;
-        };
+/// Recursively extract path primitives from page objects and form XObjects.
+/// Figures (charts, diagrams) in many PDFs are form XObjects whose child paths
+/// are not listed among the page's top-level objects.
+fn collect_object_graphics(
+    objects: &[PdfPageObject<'_>],
+    parent_matrix: Option<PdfMatrix>,
+    page_height: f64,
+    primitives: &mut Vec<GraphicPrimitive>,
+    depth: usize,
+) -> Result<(), PdfError> {
+    if depth > 8 {
+        return Ok(());
+    }
+    for object in objects {
+        if let Some(path) = object.as_path_object() {
+            extract_path_graphics(path, parent_matrix, page_height, primitives)?;
+        } else if let Some(form) = object.as_x_object_form_object() {
+            let form_matrix = form
+                .matrix()
+                .map_err(|err| PdfError::Decode(format!("cannot read form matrix: {err}")))?;
+            let combined = match parent_matrix {
+                Some(parent) => form_matrix.multiply(parent),
+                None => form_matrix,
+            };
+            let children: Vec<PdfPageObject<'_>> = form.iter().collect();
+            collect_object_graphics(
+                &children,
+                Some(combined),
+                page_height,
+                primitives,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
 
-        let fill_mode = path.fill_mode().unwrap_or(PdfPathFillMode::None);
-        let stroked = path.is_stroked().unwrap_or(false);
-        if fill_mode == PdfPathFillMode::None && !stroked {
-            // Invisible path (neither filled nor stroked): nothing to draw.
+fn extract_path_graphics(
+    path: &PdfPagePathObject<'_>,
+    parent_matrix: Option<PdfMatrix>,
+    page_height: f64,
+    primitives: &mut Vec<GraphicPrimitive>,
+) -> Result<(), PdfError> {
+    let fill_mode = path.fill_mode().unwrap_or(PdfPathFillMode::None);
+    let stroked = path.is_stroked().unwrap_or(false);
+    if fill_mode == PdfPathFillMode::None && !stroked {
+        // Invisible path (neither filled nor stroked): nothing to draw.
+        return Ok(());
+    }
+
+    let local_matrix = path
+        .matrix()
+        .map_err(|err| PdfError::Decode(format!("cannot read path matrix: {err}")))?;
+    let matrix = match parent_matrix {
+        Some(parent) => local_matrix.multiply(parent),
+        None => local_matrix,
+    };
+    let style = Style {
+        stroke_color: if stroked {
+            path.stroke_color().map(color_hex).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        fill_color: if fill_mode != PdfPathFillMode::None {
+            path.fill_color().map(color_hex).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        stroke_width: if stroked {
+            path.stroke_width()
+                .map(|width| f64::from(width.value))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        },
+    };
+
+    let mut subpaths = Vec::new();
+    let mut current: Option<SubPath> = None;
+
+    for segment in path.segments().transform(matrix).iter() {
+        let (x, y) = segment.point();
+        let (x, y) = (f64::from(x.value), f64::from(y.value));
+        if !x.is_finite() || !y.is_finite() {
             continue;
         }
+        // PDFium uses a bottom-left origin; the rest of the pipeline uses
+        // a top-left origin.
+        let point = [x, page_height - y];
+        let close = segment.is_close();
 
-        let matrix = path
-            .matrix()
-            .map_err(|err| PdfError::Decode(format!("cannot read path matrix: {err}")))?;
-        let style = Style {
-            stroke_color: if stroked {
-                path.stroke_color().map(color_hex).unwrap_or_default()
-            } else {
-                String::new()
-            },
-            fill_color: if fill_mode != PdfPathFillMode::None {
-                path.fill_color().map(color_hex).unwrap_or_default()
-            } else {
-                String::new()
-            },
-            stroke_width: if stroked {
-                path.stroke_width()
-                    .map(|width| f64::from(width.value))
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            },
-        };
-
-        let mut subpaths = Vec::new();
-        let mut current: Option<SubPath> = None;
-
-        for segment in path.segments().transform(matrix).iter() {
-            let (x, y) = segment.point();
-            let (x, y) = (f64::from(x.value), f64::from(y.value));
-            if !x.is_finite() || !y.is_finite() {
-                continue;
-            }
-            // PDFium uses a bottom-left origin; the rest of the pipeline uses
-            // a top-left origin.
-            let point = [x, page_height - y];
-            let close = segment.is_close();
-
-            match segment.segment_type() {
-                PdfPathSegmentType::MoveTo => {
-                    if let Some(subpath) = current.replace(SubPath::new(point)) {
-                        subpaths.push(subpath.finish());
-                    }
+        match segment.segment_type() {
+            PdfPathSegmentType::MoveTo => {
+                if let Some(subpath) = current.replace(SubPath::new(point)) {
+                    subpaths.push(subpath.finish());
                 }
-                PdfPathSegmentType::LineTo => {
-                    let subpath = current.get_or_insert_with(|| SubPath::new(point));
+            }
+            PdfPathSegmentType::LineTo => {
+                let subpath = current.get_or_insert_with(|| SubPath::new(point));
+                subpath.flush_curve();
+                if !same_point(subpath.cursor, point) {
+                    subpath.segments.push(SubSegment::Line {
+                        from: subpath.cursor,
+                        to: point,
+                    });
+                }
+                subpath.cursor = point;
+                if close {
+                    subpath.closed = true;
+                }
+            }
+            PdfPathSegmentType::BezierTo => {
+                let subpath = current.get_or_insert_with(|| SubPath::new(point));
+                subpath.pending_curve.push(point);
+                if subpath.pending_curve.len() == 3 {
                     subpath.flush_curve();
-                    if !same_point(subpath.cursor, point) {
-                        subpath.segments.push(SubSegment::Line {
-                            from: subpath.cursor,
-                            to: point,
-                        });
-                    }
-                    subpath.cursor = point;
-                    if close {
-                        subpath.closed = true;
-                    }
                 }
-                PdfPathSegmentType::BezierTo => {
-                    let subpath = current.get_or_insert_with(|| SubPath::new(point));
-                    subpath.pending_curve.push(point);
-                    if subpath.pending_curve.len() == 3 {
-                        subpath.flush_curve();
-                    }
-                    if close {
-                        subpath.closed = true;
-                    }
+                if close {
+                    subpath.closed = true;
                 }
-                PdfPathSegmentType::Unknown => {}
             }
-        }
-
-        if let Some(subpath) = current {
-            subpaths.push(subpath.finish());
-        }
-
-        for subpath in subpaths {
-            emit_subpath(&subpath, &style, &mut primitives);
+            PdfPathSegmentType::Unknown => {}
         }
     }
 
-    Ok(primitives)
+    if let Some(subpath) = current {
+        subpaths.push(subpath.finish());
+    }
+
+    for subpath in subpaths {
+        emit_subpath(&subpath, &style, primitives);
+    }
+    Ok(())
 }
 
 fn emit_subpath(subpath: &SubPath, style: &Style, out: &mut Vec<GraphicPrimitive>) {
