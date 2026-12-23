@@ -1,7 +1,11 @@
 use unidoc_layout::blocks::{
     body_size, classify_lines, heading_level, match_list_marker, separate_furniture,
 };
-use unidoc_model::{BlockKind, TextLine, TextRun};
+use unidoc_model::{Block, BlockKind, TextLine, TextRun};
+
+fn runs_text(block: &Block) -> String {
+    block.runs.iter().map(|run| run.text.as_str()).collect()
+}
 
 fn line(text: &str, x0: f64, top: f64, x1: f64, size: f64, bold: bool) -> TextLine {
     let run = TextRun {
@@ -98,6 +102,7 @@ fn list_markers_and_non_lists() {
     assert_eq!(blocks[0].kind, BlockKind::Bullet);
     assert_eq!(blocks[0].marker, "•");
     assert_eq!(blocks[0].text, "Replace the form");
+    assert_eq!(runs_text(&blocks[0]), "Replace the form");
     assert_eq!(blocks[0].align, "left");
 }
 
@@ -356,6 +361,90 @@ fn numbered_continuation_with_missing_dot_becomes_next_bullet() {
     assert_eq!(blocks[1].kind, BlockKind::Bullet);
     assert_eq!(blocks[1].marker, "2.");
     assert_eq!(blocks[1].text, "Second item");
+}
+
+#[test]
+fn bullet_runs_strip_marker_and_match_text() {
+    let cases = [
+        ("• Replace the form", "•", "Replace the form"),
+        ("- dash item", "•", "dash item"),
+        ("1. First item", "1.", "First item"),
+        ("а) letter item", "а)", "letter item"),
+    ];
+    for (raw, marker, item) in cases {
+        let blocks = classify_lines(&[line(raw, 50.0, 100.0, 300.0, 10.0, false)], 595.0, 842.0);
+        assert_eq!(blocks.len(), 1, "raw={raw}");
+        assert_eq!(blocks[0].kind, BlockKind::Bullet, "raw={raw}");
+        assert_eq!(blocks[0].marker, marker, "raw={raw}");
+        assert_eq!(blocks[0].text, item, "raw={raw}");
+        assert_eq!(runs_text(&blocks[0]), blocks[0].text, "raw={raw}");
+    }
+
+    let blocks = classify_lines(
+        &[
+            line("1. First item.", 50.0, 100.0, 300.0, 10.0, false),
+            line("2 Second item", 60.0, 130.0, 300.0, 10.0, false),
+        ],
+        595.0,
+        842.0,
+    );
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(
+        (blocks[0].marker.as_str(), blocks[0].text.as_str()),
+        ("1.", "First item.")
+    );
+    assert_eq!(
+        (blocks[1].marker.as_str(), blocks[1].text.as_str()),
+        ("2.", "Second item")
+    );
+    assert!(blocks.iter().all(|block| runs_text(block) == block.text));
+
+    // A marker in its own styled run is removed without disturbing item style.
+    let marker_run = TextRun {
+        text: "• ".into(),
+        font_name: "Arial".into(),
+        font_size: 10.0,
+        bold: true,
+        color: "#000000".into(),
+        ..Default::default()
+    };
+    let item_run = TextRun {
+        text: "Styled item".into(),
+        font_name: "Arial".into(),
+        font_size: 10.0,
+        color: "#000000".into(),
+        ..Default::default()
+    };
+    let styled = styled_line(
+        "• Styled item",
+        50.0,
+        100.0,
+        300.0,
+        10.0,
+        false,
+        vec![marker_run, item_run],
+    );
+    let blocks = classify_lines(&[styled], 595.0, 842.0);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].kind, BlockKind::Bullet);
+    assert_eq!(blocks[0].text, "Styled item");
+    assert_eq!(runs_text(&blocks[0]), "Styled item");
+    assert_eq!(blocks[0].runs.len(), 1);
+    assert!(!blocks[0].runs[0].bold);
+
+    // Wrapped bullet text keeps the space between lines after stripping.
+    let blocks = classify_lines(
+        &[
+            line("• First line", 50.0, 100.0, 300.0, 10.0, false),
+            line("continues here", 50.0, 113.0, 300.0, 10.0, false),
+        ],
+        595.0,
+        842.0,
+    );
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].kind, BlockKind::Bullet);
+    assert_eq!(blocks[0].text, "First line continues here");
+    assert_eq!(runs_text(&blocks[0]), blocks[0].text);
 }
 
 #[test]

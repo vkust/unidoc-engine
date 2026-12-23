@@ -536,6 +536,60 @@ fn append_separator(runs: &mut Vec<TextRun>) {
     }
 }
 
+fn trim_runs_start(runs: &mut Vec<TextRun>) {
+    while let Some(first) = runs.first_mut() {
+        let trimmed = first.text.trim_start();
+        if trimmed.len() == first.text.len() {
+            break;
+        }
+        if trimmed.is_empty() {
+            runs.remove(0);
+        } else {
+            let cut = first.text.len() - trimmed.len();
+            first.text.drain(..cut);
+            break;
+        }
+    }
+}
+
+fn remove_leading_chars(runs: &mut Vec<TextRun>, count: usize) {
+    let mut remaining = count;
+    while remaining > 0 {
+        let Some(first) = runs.first_mut() else {
+            break;
+        };
+        let chars = first.text.chars().count();
+        if chars <= remaining {
+            remaining -= chars;
+            runs.remove(0);
+        } else {
+            let cut = first
+                .text
+                .char_indices()
+                .nth(remaining)
+                .map_or(first.text.len(), |(index, _)| index);
+            first.text.drain(..cut);
+            remaining = 0;
+        }
+    }
+}
+
+/// Remove the list marker (and separating whitespace) from the start of the
+/// glued line runs so a bullet block's `runs` spell `text` without the marker.
+fn strip_bullet_prefix_from_runs(runs: &mut Vec<TextRun>, prefix: &str) {
+    let marker: String = prefix.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if marker.is_empty() {
+        return;
+    }
+    let raw: String = runs.iter().map(|run| run.text.as_str()).collect();
+    if !raw.trim_start().starts_with(&marker) {
+        return;
+    }
+    trim_runs_start(runs);
+    remove_leading_chars(runs, marker.chars().count());
+    trim_runs_start(runs);
+}
+
 /// Glue the styled runs of the lines that form one block, inserting a space
 /// between lines unless the previous line ends with a hyphenation break.
 fn glue_runs(cur: &[&TextLine]) -> Vec<TextRun> {
@@ -763,6 +817,17 @@ fn flush_group(
         .map(|line| x1(line))
         .fold(f64::NEG_INFINITY, f64::max);
     let bbox = [min_x, top(cur[0]), max_x, bottom(cur[cur.len() - 1])];
+    let bullet_prefix = if kind == BlockKind::Bullet {
+        text.strip_suffix(out_text.as_str())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    let mut runs = glue_runs(cur);
+    if kind == BlockKind::Bullet && !bullet_prefix.is_empty() {
+        strip_bullet_prefix_from_runs(&mut runs, &bullet_prefix);
+    }
 
     blocks.push(Block {
         kind,
@@ -777,7 +842,7 @@ fn flush_group(
         color,
         align: align.to_string(),
         lines: cur.iter().map(|line| (*line).clone()).collect(),
-        runs: glue_runs(cur),
+        runs,
         first_line_indent,
         ..Default::default()
     });
