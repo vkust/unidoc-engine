@@ -8,7 +8,7 @@
 //! the PDF characters inside each cell. White unstroked fills are ignored as
 //! both boundaries and backgrounds.
 
-use unidoc_model::{BBox, Block, BlockKind, Table, TableCell, TextRun};
+use unidoc_model::{BBox, Block, BlockKind, Table, TableCell, TextLine, TextRun};
 use unidoc_pdf::{GraphicKind, GraphicPrimitive, PdfChar};
 
 use crate::lines::{clean_font_name, is_bold_font, is_italic_font, lines_from_chars};
@@ -697,6 +697,88 @@ fn cell_rotation(chars: &[&PdfChar], font_size: f64) -> f64 {
     }
 }
 
+/// Build one reading-order line for a rotated cell.
+///
+/// `lines_from_chars` skips rotated glyphs (vertical margin text is not body
+/// text), so stacked table headers would otherwise lose their text. Their PDF
+/// content order is already the cell's reading order.
+fn rotated_cell_line(
+    cell_chars: &[PdfChar],
+    text_chars: &[&PdfChar],
+    font_size: f64,
+) -> Option<TextLine> {
+    let mut raw = String::new();
+    for ch in cell_chars {
+        if is_text_char(ch) {
+            raw.extend(ch.text.chars().filter(|c| !c.is_control()));
+        } else if ch.text.chars().all(char::is_whitespace) && !raw.is_empty() && !raw.ends_with(' ')
+        {
+            raw.push(' ');
+        }
+    }
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text_chars.is_empty() {
+        return None;
+    }
+    let bbox = [
+        text_chars
+            .iter()
+            .map(|ch| ch.bbox[0])
+            .fold(f64::INFINITY, f64::min),
+        text_chars
+            .iter()
+            .map(|ch| ch.bbox[1])
+            .fold(f64::INFINITY, f64::min),
+        text_chars
+            .iter()
+            .map(|ch| ch.bbox[2])
+            .fold(f64::NEG_INFINITY, f64::max),
+        text_chars
+            .iter()
+            .map(|ch| ch.bbox[3])
+            .fold(f64::NEG_INFINITY, f64::max),
+    ];
+    let names: Vec<String> = text_chars
+        .iter()
+        .map(|ch| clean_font_name(&ch.font_name))
+        .collect();
+    let font_name = dominant(&names);
+    let colors: Vec<String> = text_chars.iter().map(|ch| ch.color.clone()).collect();
+    let color = dominant(&colors);
+    let total = text_chars.len();
+    let bold = text_chars
+        .iter()
+        .filter(|ch| ch.bold || is_bold_font(&ch.font_name))
+        .count()
+        * 2
+        > total;
+    let italic = text_chars
+        .iter()
+        .filter(|ch| ch.italic || is_italic_font(&ch.font_name))
+        .count()
+        * 2
+        > total;
+    let run = TextRun {
+        text: text.clone(),
+        font_name: font_name.clone(),
+        font_size,
+        bold,
+        italic,
+        underline: false,
+        color: color.clone(),
+    };
+    Some(TextLine {
+        text,
+        bbox,
+        font_size,
+        font_name,
+        bold,
+        italic,
+        color,
+        runs: vec![run],
+    })
+}
+
 /// Fill a cell's text, runs, dominant styles, alignment, rotation and padding.
 fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     let [x0, top, x1, bottom] = bbox;
@@ -721,7 +803,23 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     if text_chars.is_empty() {
         return;
     }
-    let lines = lines_from_chars(&cell_chars);
+    let sizes: Vec<f64> = text_chars
+        .iter()
+        .map(|ch| ch.font_size)
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .collect();
+    let font_size = round1(median(sizes));
+    let rotation = cell_rotation(&text_chars, font_size);
+    // Vertical header cells contain rotated glyphs, which the body line
+    // builder intentionally skips. Build their single reading-order line
+    // before any early return so text, runs and rotation all survive.
+    let lines = if rotation != 0.0 || text_chars.iter().any(|ch| ch.rotated) {
+        rotated_cell_line(&cell_chars, &text_chars, font_size)
+            .map(|line| vec![line])
+            .unwrap_or_else(|| lines_from_chars(&cell_chars))
+    } else {
+        lines_from_chars(&cell_chars)
+    };
     if lines.is_empty() {
         return;
     }
@@ -746,13 +844,7 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
         runs.extend(line.runs.iter().cloned());
     }
     cell.runs = runs;
-
-    let sizes: Vec<f64> = text_chars
-        .iter()
-        .map(|ch| ch.font_size)
-        .filter(|size| size.is_finite() && *size > 0.0)
-        .collect();
-    cell.font_size = round1(median(sizes));
+    cell.font_size = font_size;
 
     let names: Vec<String> = text_chars
         .iter()
@@ -776,7 +868,7 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     cell.color = dominant(&colors);
 
     cell.align = cell_alignment(&text_chars, bbox);
-    cell.rotation = cell_rotation(&text_chars, cell.font_size);
+    cell.rotation = rotation;
 
     let left = text_chars
         .iter()

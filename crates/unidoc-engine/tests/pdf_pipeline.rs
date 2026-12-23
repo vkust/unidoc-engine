@@ -155,6 +155,90 @@ fn test_encrypted_and_corrupt_pdf() {
 }
 
 #[test]
+fn full_page_background_image_keeps_text_and_tables() {
+    let doc = parse_pdf(
+        &fixture("full_page_image_text.pdf"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    assert!(!doc.scanned);
+    let text = join_text(&doc);
+    assert!(
+        text.contains("Searchable background report"),
+        "text layer was erased: {text:?}"
+    );
+    assert!(
+        text.contains("full-page background image must not erase"),
+        "second text line missing: {text:?}"
+    );
+    let tables: Vec<_> = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Table)
+        .collect();
+    assert_eq!(tables.len(), 1, "table over background image was dropped");
+    let table = tables[0].table.as_ref().unwrap();
+    assert_eq!(table.rows[0], vec!["Region", "Value"]);
+    assert_eq!(table.rows[1], vec!["North", "42"]);
+    // The full-page image is a scan background, not a figure block.
+    assert!(doc.pages[0]
+        .blocks
+        .iter()
+        .all(|b| b.kind != BlockKind::Image));
+}
+
+#[test]
+fn partial_scan_is_routed_to_ocr() {
+    let empty = std::env::temp_dir().join("unidoc-empty-models-partial-scan");
+    let _ = std::fs::remove_dir_all(&empty);
+    std::fs::create_dir_all(&empty).unwrap();
+    let doc = parse_pdf(
+        &fixture("partial_scan.pdf"),
+        &ParseOptions {
+            models_dir: Some(empty),
+            ocr_enabled: false,
+            ..ParseOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(doc.scanned, "partial scan must take the OCR path");
+    assert_eq!(doc.pages.len(), 1);
+    let page = &doc.pages[0];
+    assert_eq!(page.blocks.len(), 1);
+    assert_eq!(page.blocks[0].kind, BlockKind::Image);
+    assert_eq!(page.blocks[0].bbox, [0.0, 0.0, page.width, page.height]);
+    let asset = page.blocks[0].image.as_ref().unwrap();
+    assert!(asset.width > 500 && asset.height > 500);
+}
+
+#[test]
+fn partial_figure_page_in_digital_document_stays_digital() {
+    let doc = parse_pdf(
+        &fixture("digital_with_partial_figure.pdf"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    assert!(!doc.scanned);
+    assert_eq!(doc.pages.len(), 2);
+    assert!(join_text(&doc).contains("Digital page one with plenty of body text"));
+    let page2 = &doc.pages[1];
+    let images: Vec<_> = page2
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Image)
+        .collect();
+    assert_eq!(images.len(), 1);
+    let bbox = images[0].bbox;
+    let area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]);
+    let page_area = page2.width * page2.height;
+    assert!(
+        area > 0.25 * page_area && area < 0.75 * page_area,
+        "expected partial figure bbox, got {bbox:?}"
+    );
+    assert!(images[0].image.is_some());
+}
+
+#[test]
 fn test_mixed_pdf_uses_ocr_only_for_scan_pages() {
     if !models_ready() {
         eprintln!("skip: models not set");

@@ -32,6 +32,24 @@ pub struct ExtractedImage {
     pub height: u32,
 }
 
+/// Bounding boxes of embedded raster image objects (no pixel decoding).
+pub(crate) fn image_boxes(page: &PdfPage<'_>) -> Vec<BBox> {
+    let page_height = page.height().value as f64;
+    let mut boxes = Vec::new();
+    for object in page.objects().iter() {
+        if object.as_image_object().is_none() {
+            continue;
+        }
+        let Some(bbox) = object_bbox(&object, page_height) else {
+            continue;
+        };
+        if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+            boxes.push(bbox);
+        }
+    }
+    boxes
+}
+
 pub(crate) fn extract_images(
     doc: &PdfDoc,
     page_index: usize,

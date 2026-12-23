@@ -443,17 +443,27 @@ fn vertical_cell_glyphs_report_bottom_to_top_rotation() {
             0.5,
         ),
     ];
-    // Content stream draws the header bottom-to-top: 90 degrees.
+    // Content stream draws the header bottom-to-top: 90 degrees. Real PDFium
+    // marks these glyphs rotated, so the body line builder skips them.
+    let make_rotated = |text: &str, top: f64| {
+        let mut glyph = ch(text, 48.0, top, 10.0);
+        glyph.rotated = true;
+        glyph
+    };
     let chars = vec![
-        ch("T", 48.0, 80.0, 10.0),
-        ch("o", 48.0, 68.0, 10.0),
-        ch("t", 48.0, 56.0, 10.0),
-        ch("a", 48.0, 44.0, 10.0),
-        ch("l", 48.0, 32.0, 10.0),
+        make_rotated("T", 80.0),
+        make_rotated("o", 68.0),
+        make_rotated("t", 56.0),
+        make_rotated("a", 44.0),
+        make_rotated("l", 32.0),
+        ch("4", 130.0, 40.0, 10.0),
     ];
     let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
     assert_eq!(tables.len(), 1);
     let t = tables[0].table.as_ref().unwrap();
     let cell = t.cells[0][0].as_ref().unwrap();
     assert_eq!(cell.rotation, 90.0);
+    assert_eq!(cell.text, "Total");
+    assert_eq!(cell.runs[0].text, "Total");
+    assert_eq!(t.rows[0], vec!["Total", "4"]);
 }

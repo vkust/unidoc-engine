@@ -198,6 +198,13 @@ impl PdfDoc {
         images::extract_images(self, page, &page_ref)
     }
 
+    /// Bounding boxes of raster image objects of a page (top-left origin PDF
+    /// points), without decoding their pixels. Used for cheap page routing.
+    pub fn image_boxes(&self, page: usize) -> Result<Vec<BBox>, PdfError> {
+        let page_ref = self.page(page)?;
+        Ok(images::image_boxes(&page_ref))
+    }
+
     /// Render a page into an RGB image at `dpi` dots per inch.
     ///
     /// The bitmap is cleared to white before drawing so transparent areas and

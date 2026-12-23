@@ -178,13 +178,6 @@ pub fn column_ranges(lines: &[TextLine], page_width: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Infer column x-ranges from block geometry for `reading_order`.
-///
-/// Uses the same 100-bin occupancy profile as the line-based detector, but
-/// each block contributes its own horizontal span and a run only needs one
-/// block center (a column can consist of a single block in synthetic pages).
-/// Tables and images are left out of the profile: they often span the gutter
-/// between text columns and are attributed (or treated as splitters) later.
 /// Infer column x-ranges from horizontal line coverage.
 ///
 /// Every text line (or a block's bbox when it carries no line geometry) adds

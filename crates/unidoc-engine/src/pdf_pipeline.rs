@@ -66,32 +66,91 @@ struct OcrPage {
 /// rendered and OCR'd, or kept as a single page image when OCR is disabled.
 /// `opts.force_ocr` sends every page through OCR. OCR models are loaded at
 /// most once per document and only when a scanned page is encountered.
+/// Area window (share of the page) of a partial-page figure image.
+const PARTIAL_FIGURE_MIN_AREA_RATIO: f64 = 0.25;
+const PARTIAL_FIGURE_MAX_AREA_RATIO: f64 = 0.75;
+/// A partial-page figure page in a digital document carries only a few stray
+/// characters (usually captions/footers or diagram labels) in the text layer.
+const PARTIAL_FIGURE_MAX_TEXT_CHARS: usize = 16;
+
+/// True when a low-text page in an otherwise digital document is a vector or
+/// raster figure page rather than a scan. Scanned documents (or single-page
+/// scans) keep going through OCR even when the scan image covers only part of
+/// the page.
+fn has_partial_figure_image(image_boxes: &[BBox], page_area: f64) -> bool {
+    if page_area <= 0.0 {
+        return false;
+    }
+    image_boxes.iter().any(|bbox| {
+        if !bbox.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        let width = (bbox[2] - bbox[0]).max(0.0);
+        let height = (bbox[3] - bbox[1]).max(0.0);
+        let ratio = width * height / page_area;
+        (PARTIAL_FIGURE_MIN_AREA_RATIO..PARTIAL_FIGURE_MAX_AREA_RATIO).contains(&ratio)
+    })
+}
+
+fn is_partial_figure_page(
+    text_chars: usize,
+    image_boxes: &[BBox],
+    page_area: f64,
+    mostly_digital: bool,
+) -> bool {
+    mostly_digital
+        && text_chars < PARTIAL_FIGURE_MAX_TEXT_CHARS
+        && has_partial_figure_image(image_boxes, page_area)
+}
+
 pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineError> {
     let pdf = PdfDoc::open(path).map_err(map_pdf_error)?;
     let page_count = pdf.page_count();
+    // Computed lazily only when a low-text page with a partial-page image is
+    // encountered, so ordinary digital/scanned documents do not pay a second
+    // character-extraction pass.
+    let mut mostly_digital: Option<bool> = None;
     let mut works: Vec<PageWork> = Vec::with_capacity(page_count);
 
     for index in 0..page_count {
         let (width, height) = pdf.page_size(index).map_err(map_pdf_error)?;
         let chars = pdf.chars(index).map_err(map_pdf_error)?;
         let text_chars = non_ws_chars(&chars);
-        let needs_ocr = if opts.force_ocr || text_chars >= OCR_MIN_CHARS {
-            opts.force_ocr
+        let needs_ocr = if opts.force_ocr {
+            true
+        } else if text_chars >= OCR_MIN_CHARS {
+            false
         } else {
-            // A page with only a partial-page image (a diagram or figure with
-            // a few labels) is a digital figure page, not a scan: keep it on
-            // the digital path so the figure becomes an image block instead
-            // of OCR-ing its internal labels. A scan covers most of the page.
+            // Only a partial-page figure in an already-digital document is
+            // kept on the digital path without decoding its pixels; cropped
+            // or letterboxed scans still go through OCR.
             let page_area = (width * height).max(1.0);
-            let images = pdf.images(index).map_err(map_pdf_error)?;
-            let partial_figure = images.iter().any(|image| {
-                let [x0, top, x1, bottom] = image.bbox;
-                [x0, top, x1, bottom].iter().all(|value| value.is_finite()) && {
-                    let area = (x1 - x0).max(0.0) * (bottom - top).max(0.0);
-                    area >= 0.25 * page_area && area < 0.75 * page_area
-                }
-            });
-            !partial_figure
+            let image_boxes = pdf.image_boxes(index).map_err(map_pdf_error)?;
+            if text_chars >= PARTIAL_FIGURE_MAX_TEXT_CHARS
+                || !has_partial_figure_image(&image_boxes, page_area)
+            {
+                true
+            } else {
+                let mostly = match mostly_digital {
+                    Some(value) => value,
+                    None => {
+                        // Document-level context separates a figure page
+                        // inside a digital report from a cropped scan in an
+                        // all-scan document.
+                        let mut digital_pages = 0usize;
+                        for page in 0..page_count {
+                            let page_chars = pdf.chars(page).map_err(map_pdf_error)?;
+                            if non_ws_chars(&page_chars) >= OCR_MIN_CHARS {
+                                digital_pages += 1;
+                            }
+                        }
+                        let value = page_count > 0 && digital_pages * 2 >= page_count;
+                        mostly_digital = Some(value);
+                        value
+                    }
+                };
+                !is_partial_figure_page(text_chars, &image_boxes, page_area, mostly)
+            }
         };
         if needs_ocr {
             works.push(PageWork::Ocr { width, height });
@@ -100,19 +159,33 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
 
         let graphics = pdf.graphics(index).map_err(map_pdf_error)?;
         let mut tables = extract_vector_tables(&graphics, &chars, width, height);
+        let initial_table_boxes: Vec<BBox> = tables.iter().map(|block| block.bbox).collect();
         let extracted_images = pdf.images(index).map_err(map_pdf_error)?;
-        let image_bboxes: Vec<BBox> = extracted_images
+        let page_area = (width * height).max(1.0);
+        let all_image_bboxes: Vec<BBox> = extracted_images
             .iter()
             .map(|image| image.bbox)
             .filter(|bbox| bbox.iter().all(|value| value.is_finite()))
             .collect();
-        tables.retain(|table| !table_inside_boxes(table.bbox, &image_bboxes));
+        // Only images actually kept as figure blocks may filter text/tables.
+        // A full-page searchable-scan background (or another skipped image)
+        // must not erase the digital text layer or vector tables drawn over it.
+        let mut kept_images: Vec<ExtractedImage> = Vec::new();
+        let mut figure_boxes: Vec<BBox> = Vec::new();
+        for image in extracted_images {
+            if keep_image(&image, &initial_table_boxes, page_area, text_chars) {
+                figure_boxes.push(image.bbox);
+                kept_images.push(image);
+            }
+        }
+        // Vector grids drawn over a raster figure are diagram boxes, not tables.
+        tables.retain(|table| !table_inside_boxes(table.bbox, &figure_boxes));
         let table_boxes: Vec<BBox> = tables.iter().map(|block| block.bbox).collect();
         let graphic_regions = vector_graphic_regions(
             &graphics,
             &chars,
             &table_boxes,
-            &image_bboxes,
+            &figure_boxes,
             width,
             height,
         );
@@ -120,11 +193,20 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
         // Figure 1); merge them so labels in the gap are also part of the
         // figure and do not contaminate column-gutter detection.
         let merged_regions = merge_figure_regions(&graphic_regions);
-        // Vector grids drawn inside a figure are diagram boxes, not tables.
-        tables.retain(|table| !table_inside_boxes(table.bbox, &merged_regions));
+        // Render vector figures before removing their labels: if rendering
+        // fails, keep the labels/tables as text instead of losing both.
+        let (rendered_regions, rendered_blocks) =
+            render_vector_figures(&merged_regions, |region| {
+                let rendered = pdf.render_region(index, region, 150.0).ok()?;
+                let asset = rgb_image_asset(&rendered).ok()?;
+                let mut block = Block::new(BlockKind::Image, region);
+                block.image = Some(asset);
+                Some(block)
+            });
+        figure_boxes.extend(rendered_regions.iter().copied());
+        // Vector grids drawn inside a rendered figure are diagram boxes, not tables.
+        tables.retain(|table| !table_inside_boxes(table.bbox, &figure_boxes));
         let table_boxes: Vec<BBox> = tables.iter().map(|block| block.bbox).collect();
-        let mut figure_boxes = image_bboxes.clone();
-        figure_boxes.extend(merged_regions.iter().copied());
         let filtered_chars: Vec<PdfChar> = chars
             .iter()
             .filter(|ch| {
@@ -133,30 +215,14 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
             .cloned()
             .collect();
         let raw_lines = lines_from_chars(&filtered_chars);
-        let page_area = (width * height).max(1.0);
-        let mut image_blocks = Vec::new();
-        for image in extracted_images {
-            if keep_image(&image, &table_boxes, page_area, text_chars) {
-                image_blocks.push(image_block(image));
-            }
-        }
-        // Vector figures (charts, diagrams) are rendered to PNG blocks and
-        // their labels were removed from the text lines above.
-        for region in &merged_regions {
-            if let Ok(rendered) = pdf.render_region(index, *region, 150.0) {
-                if let Ok(asset) = rgb_image_asset(&rendered) {
-                    let mut block = Block::new(BlockKind::Image, *region);
-                    block.image = Some(asset);
-                    image_blocks.push(block);
-                }
-            }
-        }
+        let mut image_blocks: Vec<Block> = kept_images.into_iter().map(image_block).collect();
+        image_blocks.extend(rendered_blocks);
 
         let background = if graphics.is_empty() {
             None
         } else {
-            let mut skipped_boxes = image_bboxes;
-            skipped_boxes.extend(graphic_regions.iter().copied());
+            let mut skipped_boxes = all_image_bboxes;
+            skipped_boxes.extend(rendered_regions.iter().copied());
             render_background(&graphics, &skipped_boxes, width, height)
         };
 
@@ -556,6 +622,23 @@ fn vector_graphic_regions(
     regions
 }
 
+/// Render figure regions, returning only successfully rendered boxes/blocks.
+/// Failed regions are deliberately left out so their labels are not removed.
+fn render_vector_figures<F>(regions: &[BBox], mut render: F) -> (Vec<BBox>, Vec<Block>)
+where
+    F: FnMut(BBox) -> Option<Block>,
+{
+    let mut rendered_regions = Vec::new();
+    let mut rendered_blocks = Vec::new();
+    for &region in regions {
+        if let Some(block) = render(region) {
+            rendered_regions.push(region);
+            rendered_blocks.push(block);
+        }
+    }
+    (rendered_regions, rendered_blocks)
+}
+
 /// Expanded box around a raster figure where stray vector labels still belong
 /// to the figure (PDFs often draw axis/annotation labels just outside the
 /// embedded image bitmap).
@@ -589,12 +672,13 @@ fn table_inside_boxes(table_bbox: BBox, boxes: &[BBox]) -> bool {
     overlap >= 0.5 * area
 }
 
-/// Merge figure regions that sit side by side on the same rows with only a
+/// Merge figure regions that sit side by side on nearly identical rows with a
 /// narrow gap (a single diagram split into two clusters by its own vector
-/// whitespace). Keeps figure-gap labels with the figure.
+/// whitespace). Regions of different heights stay separate: the bounding
+/// rectangle between them would cover body text beside the shorter figure.
 fn merge_figure_regions(regions: &[BBox]) -> Vec<BBox> {
     const MAX_GAP: f64 = 40.0;
-    const MIN_VERTICAL_OVERLAP: f64 = 0.6;
+    const MIN_HEIGHT_OVERLAP: f64 = 0.85;
     let mut merged: Vec<BBox> = Vec::new();
     for &region in regions {
         let mut candidate = region;
@@ -614,9 +698,9 @@ fn merge_figure_regions(regions: &[BBox]) -> Vec<BBox> {
                 let overlap_bottom = candidate[3].min(other[3]);
                 let overlap = (overlap_bottom - overlap_top).max(0.0);
                 let height = (candidate[3] - candidate[1])
-                    .min(other[3] - other[1])
+                    .max(other[3] - other[1])
                     .max(1.0);
-                if gap <= MAX_GAP && overlap >= MIN_VERTICAL_OVERLAP * height {
+                if gap <= MAX_GAP && overlap >= MIN_HEIGHT_OVERLAP * height {
                     candidate = [
                         candidate[0].min(other[0]),
                         candidate[1].min(other[1]),
@@ -635,13 +719,36 @@ fn merge_figure_regions(regions: &[BBox]) -> Vec<BBox> {
     merged
 }
 
+/// Label padding scales with the figure size, capped at [`FIGURE_LABEL_PAD`]:
+/// a small letterhead logo must not capture adjacent text blocks 24 pt away.
+fn figure_label_pad(figure: &BBox) -> f64 {
+    let width = (figure[2] - figure[0]).max(0.0);
+    let height = (figure[3] - figure[1]).max(0.0);
+    (0.15 * width.min(height)).min(FIGURE_LABEL_PAD)
+}
+
+fn bbox_intersection_area(a: BBox, b: BBox) -> f64 {
+    let width = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let height = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    width * height
+}
+
 /// Captions sit right beside figures and start with a label word; everything
 /// else inside the padded figure box is a chart/diagram label.
 fn starts_like_caption(text: &str) -> bool {
     let lower = text.trim_start().to_lowercase();
-    ["figure", "fig.", "fig ", "table", "таблица", "рис.", "рис "]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    [
+        "figure",
+        "fig.",
+        "fig ",
+        "table",
+        "таблица",
+        "рисунок",
+        "рис.",
+        "рис ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 fn keep_block_outside_figures(block: &Block, figure_boxes: &[BBox]) -> bool {
@@ -654,11 +761,23 @@ fn keep_block_outside_figures(block: &Block, figure_boxes: &[BBox]) -> bool {
     }
     let cx = (x0 + x1) / 2.0;
     let cy = (top + bottom) / 2.0;
-    let near_figure = figure_boxes.iter().any(|box_| {
-        cx >= box_[0] - FIGURE_LABEL_PAD
-            && cx <= box_[2] + FIGURE_LABEL_PAD
-            && cy >= box_[1] - FIGURE_LABEL_PAD
-            && cy <= box_[3] + FIGURE_LABEL_PAD
+    let block_area = (x1 - x0).max(0.0) * (bottom - top).max(0.0);
+    let near_figure = figure_boxes.iter().any(|figure| {
+        let pad = figure_label_pad(figure);
+        let label_box = [
+            figure[0] - pad,
+            figure[1] - pad,
+            figure[2] + pad,
+            figure[3] + pad,
+        ];
+        if cx < label_box[0] || cx > label_box[2] || cy < label_box[1] || cy > label_box[3] {
+            return false;
+        }
+        // A block merely centred near a figure (for example a letterhead line
+        // next to a logo) is kept; a chart label is mostly inside the padded
+        // figure box.
+        block_area > 0.0
+            && bbox_intersection_area([x0, top, x1, bottom], label_box) >= 0.5 * block_area
     });
     !near_figure || starts_like_caption(&block.text)
 }
@@ -794,5 +913,72 @@ mod tests {
             password.to_string(),
             "PDF is password-protected; remove the password and try again"
         );
+    }
+
+    #[test]
+    fn partial_figure_routing_requires_digital_document_and_low_text() {
+        let page_area = 595.28 * 841.89;
+        let partial = [[70.0, 120.0, 520.0, 720.0]];
+        assert!(is_partial_figure_page(0, &partial, page_area, true));
+        assert!(!is_partial_figure_page(0, &partial, page_area, false));
+        assert!(!is_partial_figure_page(20, &partial, page_area, true));
+        let full_page = [[0.0, 0.0, 595.28, 841.89]];
+        assert!(!is_partial_figure_page(0, &full_page, page_area, true));
+    }
+
+    #[test]
+    fn merge_figure_regions_only_joins_equal_height_split_diagrams() {
+        // BERT Figure 1: two clusters of the same diagram with a 35 pt gap.
+        let split = [[74.9, 64.9, 260.5, 244.4], [295.1, 62.2, 523.1, 244.4]];
+        let merged = merge_figure_regions(&split);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0], [74.9, 62.2, 523.1, 244.4]);
+
+        // Two figures of different heights must not be merged: the bounding
+        // rectangle would cover body text beside the shorter figure.
+        let different = [[50.0, 50.0, 150.0, 120.0], [170.0, 50.0, 270.0, 320.0]];
+        let separate = merge_figure_regions(&different);
+        assert_eq!(separate.len(), 2);
+        assert_eq!(separate[0], different[0]);
+        assert_eq!(separate[1], different[1]);
+    }
+
+    #[test]
+    fn figure_label_filter_scales_pad_and_protects_letterhead_and_russian_caption() {
+        let make_block = |bbox: BBox, text: &str| {
+            let mut block = Block::new(BlockKind::Paragraph, bbox);
+            block.text = text.to_string();
+            block
+        };
+        // Small letterhead logo: 15% of 40pt = 6pt pad; adjacent short text
+        // just to the right stays (the old fixed 24pt pad dropped it).
+        let logo = [[50.0, 50.0, 90.0, 90.0]];
+        assert!((figure_label_pad(&logo[0]) - 6.0).abs() < 1e-9);
+        let adjacent = make_block([92.0, 55.0, 104.0, 68.0], "Acme");
+        assert!(keep_block_outside_figures(&adjacent, &logo));
+
+        // Large figure: a chart label mostly inside the padded figure box is
+        // dropped, while a Russian caption and a body line stay.
+        let figure = [[50.0, 100.0, 300.0, 500.0]];
+        assert!((figure_label_pad(&figure[0]) - FIGURE_LABEL_PAD).abs() < 1e-9);
+        let label = make_block([60.0, 110.0, 100.0, 120.0], "output size: 224");
+        assert!(!keep_block_outside_figures(&label, &figure));
+        let caption = make_block([40.0, 510.0, 220.0, 525.0], "Рисунок 1. Схема");
+        assert!(starts_like_caption("Рисунок 1. Схема"));
+        assert!(keep_block_outside_figures(&caption, &figure));
+        assert!(starts_like_caption("Figure 3. Example"));
+        let body = make_block([310.0, 110.0, 500.0, 140.0], "body text");
+        assert!(keep_block_outside_figures(&body, &figure));
+    }
+
+    #[test]
+    fn failed_vector_figure_render_is_not_added_to_figure_boxes() {
+        let regions = [[50.0, 50.0, 150.0, 150.0], [200.0, 50.0, 300.0, 150.0]];
+        let (rendered_regions, rendered_blocks) = render_vector_figures(&regions, |region| {
+            (region[0] > 100.0).then(|| Block::new(BlockKind::Image, region))
+        });
+        assert_eq!(rendered_regions, vec![regions[1]]);
+        assert_eq!(rendered_blocks.len(), 1);
+        assert!(!rendered_regions.contains(&regions[0]));
     }
 }

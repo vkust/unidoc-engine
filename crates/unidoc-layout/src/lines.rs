@@ -565,17 +565,6 @@ pub fn lines_from_chars(chars: &[PdfChar]) -> Vec<TextLine> {
     lines_from_rows(chars, rows, gutters)
 }
 
-/// Like [`lines_from_chars`], but detects column gutters from `layout_chars`
-/// instead of `chars`. The PDF pipeline passes all non-table characters
-/// (including figure labels that are removed from the final text) so that a
-/// figure occupying most of one column does not hide the page's gutter.
-pub fn lines_from_chars_with_context(chars: &[PdfChar], layout_chars: &[PdfChar]) -> Vec<TextLine> {
-    let rows = build_rows(chars);
-    let layout_rows = build_rows(layout_chars);
-    let gutters = detect_column_gutters(&layout_rows);
-    lines_from_rows(chars, rows, gutters)
-}
-
 fn build_rows(chars: &[PdfChar]) -> Vec<Row> {
     let mut glyphs: Vec<Glyph> = Vec::new();
     for (order, ch) in chars.iter().enumerate() {
