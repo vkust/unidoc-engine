@@ -461,6 +461,59 @@ fn hyphen_continuation_joins_without_space_in_text_and_runs() {
 }
 
 #[test]
+fn parallel_columns_do_not_merge_as_indented_paragraphs() {
+    // Row-major input (left, right, left, right): the right-column line is
+    // far beyond any first-line indent and must not absorb the left margin
+    // continuation of the next row.
+    let lines = vec![
+        line(
+            "Left first line of the column.",
+            50.0,
+            100.0,
+            280.0,
+            10.0,
+            false,
+        ),
+        line(
+            "Right first line of the column.",
+            320.0,
+            100.0,
+            550.0,
+            10.0,
+            false,
+        ),
+        line(
+            "Left second line of the column.",
+            50.0,
+            113.0,
+            280.0,
+            10.0,
+            false,
+        ),
+        line(
+            "Right second line of the column.",
+            320.0,
+            113.0,
+            550.0,
+            10.0,
+            false,
+        ),
+    ];
+    let blocks = classify_lines(&lines, 595.0, 842.0);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(
+        blocks[0].text,
+        "Left first line of the column. Left second line of the column."
+    );
+    assert_eq!(
+        blocks[1].text,
+        "Right first line of the column. Right second line of the column."
+    );
+    assert_eq!(blocks[0].lines.len(), 2);
+    assert_eq!(blocks[1].lines.len(), 2);
+}
+
+#[test]
 fn centered_and_right_lines_get_alignment_hints() {
     let blocks = classify_lines(
         &[

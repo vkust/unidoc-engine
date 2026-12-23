@@ -896,7 +896,13 @@ fn can_append(group: &[&TextLine], line: &TextLine, content_left: f64, page_widt
     let narrower = 1.0_f64.max((x1(line) - x0(line)).min(x1(prev) - x0(prev)));
     let prev_indented = x0(prev) > content_left + 6.0_f64.max(prev.font_size * 0.5);
     let line_at_margin = (x0(line) - content_left).abs() <= 3.0_f64.max(line.font_size * 0.25);
-    if overlap < GROUP_OVERLAP * narrower && !(prev_indented && line_at_margin) {
+    // A first-line indent is at most 30 pt or 10% of the page width; a line
+    // starting further right belongs to another column, not to an indented
+    // paragraph, so it must not absorb a continuation line at the left margin.
+    let prev_may_be_indent = x0(prev) <= content_left + 30.0_f64.max(page_width * 0.10);
+    if overlap < GROUP_OVERLAP * narrower
+        && !(prev_indented && prev_may_be_indent && line_at_margin)
+    {
         return false;
     }
     if (line.font_size - prev.font_size).abs() > GROUP_SIZE_TOLERANCE {
