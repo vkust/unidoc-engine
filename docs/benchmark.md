@@ -22,8 +22,8 @@ CI собирает MSVC). OCR-модели — 8 файлов из `models/mani
 | Phase 2 OCR/табличные гейты | `benchmarks/unidoc_phase2_gate.py --bin <exe> --json ... --markdown ...` | exit 0, **все PASS**: dirty 0.9698/0.8847, camera 0.9617/0.9147, handwriting 0.5848/0.5363, tables 8/10 recall 0.8000 FP 0 |
 | Публичный корпус | `run_public_benchmark.py --engines native,unidoc --max-pages 4 --no-warmup` | unidoc 7/7 без ошибок, 18.119 с, 89 717 символов, 8 таблиц; auto 7/7 |
 | Гейты Phase 1 | `benchmarks/unidoc_gate.py --bin <exe>` | exit 0, **4/4 PASS** (quarterly 1.0/1.0 3 стр./2 табл.; ResNet 0.9931/0.9816; BERT 0.9840/0.9744; arctic 0.9984/0.9981, 76 стр./3 табл.) |
-| Упаковка | `scripts/package.ps1 -Version 0.2.0 -OrtLibPath <ort lib>` + `scripts/verify_package.py` | zip **43 213 760 Б** (41.21 MiB), **18 записей**, SHA-256 `2f99238b…`, лимит 100 MiB выполнен |
-| Тесты PdfToAll | `pytest -q -o addopts=""` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR`/`ORT_DYLIB_PATH` | **216 passed, 1 skipped**; без бинарника 2 адаптерных теста пропускаются (214 passed, 3 skipped) |
+| Упаковка | `scripts/package.ps1 -Version 0.2.0 -OrtLibPath <ort lib>` + `scripts/verify_package.py` | zip **43 213 751 Б** (41.21 MiB), **18 записей**, SHA-256 `8f06c8db…`, лимит 100 MiB выполнен |
+| Тесты PdfToAll | `pytest -q -o addopts=""` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR`/`ORT_DYLIB_PATH` | **221 passed, 1 skipped**; без бинарника 2 адаптерных теста пропускаются (219 passed, 3 skipped) |
 | Качество PdfToAll | `ruff check src tests packaging benchmarks`; `node --check desktop/web/*.js` | чисто (exit 0) |
 
 ## 1. Гейты Phase 2 (release exe, 2026-12-24)
@@ -55,7 +55,7 @@ Exit 0, `ok: true`, `failed: []`:
 - **camera**: en 0.9929/0.9681 (1726, 7.05 с), ru 0.8737/0.7221 (3575, 11.34 с),
   fr 0.9905/0.9823 (2154, 7.55 с), es 0.9898/0.9864 (1761, 7.53 с).
 - **handwriting**: Gettysburg Address Bliss copy, 3 стр., 1571 символ,
-  13.89 с, 0.5848/0.5363 (baseline 148 символов / 0.4685/0.4336).
+  13.89 с, 0.5848/0.5363 (baseline 1535 символов / 0.4685/0.4336).
 - **tables** (публичный корпус, первые 4 стр.):
   `arxiv_attention` 0/0 (native 0), `arxiv_resnet` 0/0 (0), `arxiv_bert` 0
   против 5 native, `irs_w9` **8** против 5 native, `un_udhr_ru` 0/0 (0),
@@ -149,7 +149,7 @@ python benchmarks\run_public_benchmark.py --engines native,unidoc `
 Отчёт `docs/unidoc_public_benchmark.md`: `unidoc` — 7/7 без ошибок, 18.119 с
 (avg 2.588 с), 89 717 символов, **8 таблиц**, 7 изображений; `native` — 7/7,
 12.969 с (avg 1.853 с), 85 503 символа, 10 таблиц, 29 изображений. На
-цифровых PDF `unidoc` быстрее native в 4–11 раз (arXiv attention 0.40 с
+цифровых PDF `unidoc` быстрее native в 4–13 раз (arXiv attention 0.40 с
 против 1.72 с, BERT 0.29 против 3.67), на русском скане 16.56 с (OCR).
 `auto_routing`: 7/7 совпадений с ожидаемым (`native`/`docling`/`marker`).
 `auto` не изменялся.
@@ -201,10 +201,10 @@ python scripts\verify_package.py dist\unidoc-engine-0.2.0-windows-x64.zip --vers
 - Архив: `dist/unidoc-engine-0.2.0-windows-x64.zip` (не коммитится, `dist/` в
   `.gitignore`; повторная сборка с теми же входами даёт тот же SHA-256 —
   фиксированный timestamp записей).
-- Размер: **43 213 760 Б (41.21 MiB)**, лимит 104 857 600 Б (100 MiB)
+- Размер: **43 213 751 Б (41.21 MiB)**, лимит 104 857 600 Б (100 MiB)
   выполнен с запасом. 18 записей, только forward-slash имена.
-- SHA-256: `2f99238b1b6f9793369fd66a6780ebcc9dadfaae0a4cf9b45c43b74c5414f711`
-  (`.zip.sha256` содержит `2f99238b…  unidoc-engine-0.2.0-windows-x64.zip`).
+- SHA-256: `8f06c8dbd60df63a085df789b914a6930f8f6fc40927bf118932394ef848798a`
+  (`.zip.sha256` содержит `8f06c8db…  unidoc-engine-0.2.0-windows-x64.zip`).
 - **Локальная GNU-сборка ≠ релизный CI-ассет.** Значения выше — локальный
   GNU-бинарь; CI (`release.yml`) собирает MSVC-бинарник, у которого другой
   SHA-256. Для пина в PdfToAll (`UNIDOC_PACK_SHA256`) нужен SHA из
@@ -219,7 +219,7 @@ python scripts\verify_package.py dist\unidoc-engine-0.2.0-windows-x64.zip --vers
     `d42c452a4cf8ca19a87e9c659d4e05035be742c21696ac13431cf73ac1bbf14b`,
     pdfium-8066 windows/x86_64);
   - `LICENSE` — 1 076, `THIRD_PARTY_LICENSES.txt` — 15 473, `README.md` —
-    24 744, `docs/licenses.md` — 5 002;
+    24 734, `docs/licenses.md` — 5 002;
   - `models/manifest.json` — 3 219, `models/README.md` — 11 927;
   - `models/det.onnx` — 4 819 576, `models/cls.onnx` — 1 018 508,
     `models/rec_cyrillic.onnx` — 8 074 092, `models/rec_latin.onnx` — 7 904 513,

@@ -61,7 +61,10 @@ def sha256_file(path: Path) -> str:
 
 
 def check_relative_links(archive: zipfile.ZipFile, names: set[str], doc: str) -> None:
-    text = archive.read(doc).decode("utf-8")
+    try:
+        text = archive.read(doc).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackageError(f"{doc} is not valid UTF-8: {exc}") from exc
     base = posixpath.dirname(doc)
     for match in LINK_RE.finditer(text):
         target = match.group(1)
@@ -94,9 +97,13 @@ def verify(zip_path: Path, version: str | None) -> dict:
     sha_path = zip_path.with_name(zip_path.name + ".sha256")
     if not sha_path.is_file():
         raise PackageError(f"missing checksum file: {sha_path}")
+    try:
+        checksum_text = sha_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackageError(f"{sha_path} is not valid UTF-8: {exc}") from exc
     checksum_lines = [
         line.strip()
-        for line in sha_path.read_text(encoding="utf-8").splitlines()
+        for line in checksum_text.splitlines()
         if line.strip()
     ]
     if len(checksum_lines) != 1:
@@ -142,6 +149,8 @@ def verify(zip_path: Path, version: str | None) -> dict:
             manifest = json.loads(archive.read("models/manifest.json").decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise PackageError(f"invalid models/manifest.json: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise PackageError("models/manifest.json must be a JSON object")
         models = manifest.get("models")
         if not isinstance(models, list) or not models:
             raise PackageError("models/manifest.json lists no models")
@@ -205,7 +214,10 @@ def verify(zip_path: Path, version: str | None) -> dict:
             if name not in TEXT_ENTRIES and info_by_name[name].file_size <= 0:
                 raise PackageError(f"archive entry is empty: {name}")
 
-        licenses = archive.read("THIRD_PARTY_LICENSES.txt").decode("utf-8")
+        try:
+            licenses = archive.read("THIRD_PARTY_LICENSES.txt").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PackageError(f"THIRD_PARTY_LICENSES.txt is not valid UTF-8: {exc}") from exc
         for entry_name in sorted(model_checks):
             if entry_name not in licenses:
                 raise PackageError(
@@ -235,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         result = verify(Path(args.zip_path), args.version)
-    except (OSError, PackageError, zipfile.BadZipFile) as exc:
+    except (OSError, PackageError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"archive: {args.zip_path}")
