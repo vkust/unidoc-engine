@@ -17,6 +17,10 @@ use unidoc_types::PdfChar;
 /// heuristic for far-apart header fields).
 const SPLIT_FONT_FACTOR: f64 = 3.0;
 const SPLIT_MIN_GAP: f64 = 24.0;
+/// Gaps wider than this many font sizes are form-field / column breaks even
+/// on dense single-column pages where justified word spaces (about 2-4em at
+/// most) suppress the ordinary wide-gap fallback.
+const WIDE_SPLIT_FONT_FACTOR: f64 = 6.0;
 /// Minimum width (PDF points) of a vertical strip that is empty in most text
 /// rows to count as a column gutter. Bins in a gutter are crossed only by
 /// full-width elements (titles, abstracts, figures).
@@ -792,21 +796,21 @@ fn lines_from_rows(
             if let Some(segment) = segments.last_mut() {
                 let prev = *segment.last().expect("segment is never empty");
                 let gap = glyph.bbox[0] - prev.bbox[2];
-                let split = match &gutters {
-                    // With a full page of rows, only persistent column
-                    // gutters split lines; justified text can stretch a word
-                    // gap to any width (the arctic book reaches ~50pt).
-                    Some(gutters) => gutters.iter().any(|&(g0, g1)| {
-                        let center = (g0 + g1) / 2.0;
-                        prev.bbox[2] <= center
-                            && glyph.bbox[0] >= center
-                            && gap > (0.8 * (g1 - g0)).max(4.0)
-                    }),
-                    None => {
-                        gap > SPLIT_MIN_GAP
-                            .max(SPLIT_FONT_FACTOR * prev.font_size.max(glyph.font_size))
-                    }
-                };
+                let max_font = prev.font_size.max(glyph.font_size);
+                let very_wide_gap = gap > SPLIT_MIN_GAP.max(WIDE_SPLIT_FONT_FACTOR * max_font);
+                let split = very_wide_gap
+                    || match &gutters {
+                        // With a full page of rows, only persistent column
+                        // gutters split lines; justified text can stretch a word
+                        // gap to any width (the arctic book reaches ~50pt).
+                        Some(gutters) => gutters.iter().any(|&(g0, g1)| {
+                            let center = (g0 + g1) / 2.0;
+                            prev.bbox[2] <= center
+                                && glyph.bbox[0] >= center
+                                && gap > (0.8 * (g1 - g0)).max(4.0)
+                        }),
+                        None => gap > SPLIT_MIN_GAP.max(SPLIT_FONT_FACTOR * max_font),
+                    };
                 if split {
                     segments.push(vec![glyph]);
                     continue;

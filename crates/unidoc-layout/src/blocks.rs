@@ -18,8 +18,14 @@ pub const HEADING_RATIO: f64 = 1.18;
 /// Top/bottom page strip where running headers and footers live.
 pub const EDGE_BAND: f64 = 0.08;
 
-/// Vertical gap over the larger line size that always starts a new block.
-const MAX_GROUP_GAP: f64 = 0.95;
+/// Vertical gap over the larger line size that starts a new block. PDFium
+/// ink boxes are tight (a line without descenders is only ~0.75em tall), so
+/// normal leading at 1.6-1.9em produces ~1.0-1.2em bbox gaps.
+const MAX_GROUP_GAP: f64 = 1.25;
+/// Maximum top-to-top pitch inside one paragraph (2em). OCR boxes estimate
+/// font_size = height/0.9, so widely separated OCR lines at >2.1em stay apart
+/// even though their bbox gap alone resembles tight PDF leading.
+const MAX_TOP_PITCH: f64 = 2.0;
 /// Size difference that breaks a paragraph group.
 const GROUP_SIZE_TOLERANCE: f64 = 0.6;
 /// Minimum horizontal overlap (relative to the narrower line) to keep grouping.
@@ -523,6 +529,71 @@ fn is_toc_entry_end(text: &str) -> bool {
     false
 }
 
+/// Rejoin same-row fragments split by column-gutter/wide-gap detection on a
+/// TOC page (justified titles with wide word spaces and separate page-number
+/// segments) into one visual line.
+fn merge_toc_row_fragments(lines: &[&TextLine]) -> Vec<TextLine> {
+    struct RowAcc<'a> {
+        center: f64,
+        size: f64,
+        fragments: Vec<&'a TextLine>,
+    }
+    let mut rows: Vec<RowAcc<'_>> = Vec::new();
+    for &line in lines {
+        let center = (line.bbox[1] + line.bbox[3]) / 2.0;
+        let mut best: Option<(usize, f64)> = None;
+        for (index, row) in rows.iter().enumerate() {
+            let tolerance = (row.size.max(line.font_size) * 0.6).max(1.5);
+            let distance = (center - row.center).abs();
+            if distance <= tolerance && best.is_none_or(|(_, best)| distance < best) {
+                best = Some((index, distance));
+            }
+        }
+        match best {
+            Some((index, _)) => {
+                let row = &mut rows[index];
+                let count = row.fragments.len() as f64;
+                row.center = (row.center * count + center) / (count + 1.0);
+                row.size = row.size.max(line.font_size);
+                row.fragments.push(line);
+            }
+            None => rows.push(RowAcc {
+                center,
+                size: line.font_size,
+                fragments: vec![line],
+            }),
+        }
+    }
+    rows.sort_by(|a, b| a.center.total_cmp(&b.center));
+    let mut out: Vec<TextLine> = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.fragments
+            .sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+        if let Some(&first) = row.fragments.first() {
+            if row.fragments.len() == 1 {
+                out.push(first.clone());
+                continue;
+            }
+            let mut merged = first.clone();
+            for fragment in row.fragments.iter().skip(1) {
+                merged.text = format!("{} {}", merged.text.trim_end(), fragment.text.trim());
+                merged.bbox[0] = merged.bbox[0].min(fragment.bbox[0]);
+                merged.bbox[1] = merged.bbox[1].min(fragment.bbox[1]);
+                merged.bbox[2] = merged.bbox[2].max(fragment.bbox[2]);
+                merged.bbox[3] = merged.bbox[3].max(fragment.bbox[3]);
+                if let Some(last) = merged.runs.last_mut() {
+                    if !last.text.ends_with(char::is_whitespace) {
+                        last.text.push(' ');
+                    }
+                }
+                merged.runs.extend(fragment.runs.iter().cloned());
+            }
+            out.push(merged);
+        }
+    }
+    out
+}
+
 fn is_caption_prefix(text: &str) -> bool {
     let low = text.to_lowercase();
     ["figure", "fig.", "table", "рис", "табл"]
@@ -971,8 +1042,9 @@ fn can_append(group: &[&TextLine], line: &TextLine, content_left: f64, page_widt
     if top(line) - top(prev) <= 0.5_f64.max(prev.font_size.min(line.font_size) * 0.4) {
         return false;
     }
+    let max_size = prev.font_size.max(line.font_size);
     let gap = top(line) - bottom(prev);
-    if gap > prev.font_size.max(line.font_size) * MAX_GROUP_GAP {
+    if gap > max_size * MAX_GROUP_GAP || top(line) - top(prev) > max_size * MAX_TOP_PITCH {
         return false;
     }
     let overlap = x1(line).min(x1(prev)) - x0(line).max(x0(prev));
@@ -1037,9 +1109,11 @@ fn classify_refs_with_body(lines: &[&TextLine], body: f64, page_width: f64) -> V
         .filter(|line| has_toc_leader(&line.text))
         .count();
     if leader_lines >= 3 {
+        let merged_lines = merge_toc_row_fragments(lines);
+        let lines: Vec<&TextLine> = merged_lines.iter().collect();
         let mut groups: Vec<(Vec<&TextLine>, bool)> = Vec::new();
         let mut current: Vec<&TextLine> = Vec::new();
-        for &line in lines {
+        for line in lines {
             let stripped = line.text.trim();
             let upper = stripped.to_uppercase();
             let standalone_heading =

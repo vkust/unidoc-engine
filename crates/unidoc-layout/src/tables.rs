@@ -1010,12 +1010,128 @@ fn is_text_char(ch: &PdfChar) -> bool {
     ch.text == "\u{7f}" || !ch.text.chars().any(char::is_control)
 }
 
-/// Port of `ingest.py::_cell_alignment`.
-fn cell_alignment(chars: &[&PdfChar], bbox: BBox) -> String {
+/// Group cell glyphs into visual lines by vertical centre; returns
+/// `(left, right, centre_y)` for each line.
+struct CellLineAcc {
+    left: f64,
+    right: f64,
+    sum_y: f64,
+    count: usize,
+}
+
+impl CellLineAcc {
+    fn center(&self) -> f64 {
+        self.sum_y / self.count as f64
+    }
+}
+
+fn cell_alignment_lines(chars: &[&PdfChar]) -> Vec<(f64, f64, f64)> {
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let sizes: Vec<f64> = chars
+        .iter()
+        .map(|ch| ch.font_size)
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .collect();
+    let size = if sizes.is_empty() {
+        10.0
+    } else {
+        sizes.iter().sum::<f64>() / sizes.len() as f64
+    };
+    let tolerance = (0.5 * size).max(2.0);
+    let mut sorted: Vec<&PdfChar> = chars.to_vec();
+    sorted.sort_by(|a, b| {
+        let ya = (a.bbox[1] + a.bbox[3]) / 2.0;
+        let yb = (b.bbox[1] + b.bbox[3]) / 2.0;
+        ya.total_cmp(&yb)
+            .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
+    });
+    let mut lines: Vec<CellLineAcc> = Vec::new();
+    for ch in sorted {
+        let center = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+        if let Some(last) = lines.last_mut() {
+            if (center - last.center()).abs() <= tolerance {
+                last.left = last.left.min(ch.bbox[0]);
+                last.right = last.right.max(ch.bbox[2]);
+                last.sum_y += center;
+                last.count += 1;
+                continue;
+            }
+        }
+        lines.push(CellLineAcc {
+            left: ch.bbox[0],
+            right: ch.bbox[2],
+            sum_y: center,
+            count: 1,
+        });
+    }
+    lines
+        .into_iter()
+        .map(|line| (line.left, line.right, line.center()))
+        .collect()
+}
+
+/// Port of `ingest.py::_cell_alignment`, extended to inspect multi-line cells:
+/// justified wrapped cells fill the cell width on every line except the last,
+/// which shares the left edge; the global bounding box alone would call them
+/// centered.
+fn cell_alignment(chars: &[&PdfChar], bbox: BBox, rotated: bool) -> String {
     if chars.is_empty() {
         return String::new();
     }
     let [x0, _top, x1, _bottom] = bbox;
+    if rotated {
+        // Vertical header text is centred across its rotated cell; applying
+        // horizontal gap heuristics to a stacked glyph box mislabels it as
+        // right-aligned.
+        return "center".to_string();
+    }
+    let lines = cell_alignment_lines(chars);
+    if lines.len() >= 2 {
+        let lefts: Vec<f64> = lines.iter().map(|line| line.0).collect();
+        let rights: Vec<f64> = lines.iter().map(|line| line.1).collect();
+        let centers: Vec<f64> = lines.iter().map(|line| (line.0 + line.1) / 2.0).collect();
+        let range = |values: &[f64]| {
+            let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            hi - lo
+        };
+        let tolerance = 2.0;
+        let left_aligned = range(&lefts) <= tolerance;
+        let right_aligned = range(&rights) <= tolerance;
+        let center_aligned = range(&centers) <= tolerance;
+        if left_aligned {
+            let nonlast = &rights[..rights.len() - 1];
+            let nonlast_aligned = range(nonlast) <= tolerance;
+            let max_right = rights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let left_gap = (lefts.iter().copied().fold(f64::INFINITY, f64::min) - x0).max(0.0);
+            let right_gap = (x1 - max_right).max(0.0);
+            let mean_nonlast_width = lines[..lines.len() - 1]
+                .iter()
+                .map(|line| line.1 - line.0)
+                .sum::<f64>()
+                / (lines.len() - 1) as f64;
+            let width = (x1 - x0).max(1.0);
+            // Centered header text often has near-equal line widths and
+            // symmetric margins; only full-width flushed lines are justified.
+            if nonlast_aligned
+                && right_gap <= (left_gap + 3.0).max(6.0)
+                && mean_nonlast_width >= 0.80 * width
+            {
+                return "justify".to_string();
+            }
+        }
+        if center_aligned {
+            let widths: Vec<f64> = lines.iter().map(|line| line.1 - line.0).collect();
+            if range(&widths) > tolerance {
+                return "center".to_string();
+            }
+        }
+        if right_aligned && !left_aligned {
+            return "right".to_string();
+        }
+    }
     let left = chars
         .iter()
         .map(|ch| ch.bbox[0])
@@ -1039,45 +1155,85 @@ fn cell_alignment(chars: &[&PdfChar], bbox: BBox) -> String {
 /// Infer vertical text rotation (0/90/270) from stacked glyph geometry.
 ///
 /// `PdfChar` carries no text matrix, so rotated cells are recognised by their
-/// layout: glyph centres share one x position and advance vertically in the
-/// content stream. Content order bottom-to-top is 90 degrees (bottom-to-top in
-/// the model), top-to-bottom is 270.
+/// layout: glyphs advance vertically (their content order moves along y) while
+/// sitting in one or a few narrow x columns (wrapped vertical headers put
+/// several lines side by side). Content order bottom-to-top is 90 degrees
+/// (bottom-to-top in the model), top-to-bottom is 270.
 fn cell_rotation(chars: &[&PdfChar], font_size: f64) -> f64 {
     if chars.len() < 2 {
         return 0.0;
     }
     let size = if font_size > 0.0 { font_size } else { 10.0 };
-    let xs: Vec<f64> = chars
+    let min_x = chars
         .iter()
         .map(|ch| (ch.bbox[0] + ch.bbox[2]) / 2.0)
-        .collect();
-    let ys: Vec<f64> = chars
+        .fold(f64::INFINITY, f64::min);
+    let max_x = chars
+        .iter()
+        .map(|ch| (ch.bbox[0] + ch.bbox[2]) / 2.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = chars
         .iter()
         .map(|ch| (ch.bbox[1] + ch.bbox[3]) / 2.0)
-        .collect();
-    let mean_x = xs.iter().sum::<f64>() / xs.len() as f64;
-    let max_dx = xs.iter().map(|x| (x - mean_x).abs()).fold(0.0, f64::max);
-    if max_dx > (0.35 * size).max(1.0) {
-        return 0.0;
-    }
-    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        .fold(f64::INFINITY, f64::min);
+    let max_y = chars
+        .iter()
+        .map(|ch| (ch.bbox[1] + ch.bbox[3]) / 2.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     if max_y - min_y <= max_x - min_x {
         return 0.0;
     }
+    let x_tolerance = (0.22 * size).max(0.8);
+    let mut clusters: Vec<Vec<&PdfChar>> = Vec::new();
+    let mut centers: Vec<f64> = Vec::new();
+    for ch in chars {
+        let x = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+        let mut best: Option<(usize, f64)> = None;
+        for (index, center) in centers.iter().enumerate() {
+            let distance = (x - center).abs();
+            if distance <= x_tolerance && best.is_none_or(|(_, best)| distance < best) {
+                best = Some((index, distance));
+            }
+        }
+        match best {
+            Some((index, _)) => {
+                let count = clusters[index].len() as f64;
+                centers[index] = (centers[index] * count + x) / (count + 1.0);
+                clusters[index].push(ch);
+            }
+            None => {
+                centers.push(x);
+                clusters.push(vec![ch]);
+            }
+        }
+    }
     let mut sign = 0.0_f64;
-    for pair in ys.windows(2) {
-        let delta = pair[1] - pair[0];
-        if delta.abs() < 0.15 * size || delta.abs() > 2.0 * size {
-            return 0.0;
+    let mut moves = 0usize;
+    for cluster in &clusters {
+        let mut prev_y: Option<f64> = None;
+        for ch in cluster {
+            let y = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+            if let Some(prev) = prev_y {
+                let delta = y - prev;
+                if delta.abs() < 0.25 * size {
+                    continue;
+                }
+                if delta.abs() > 2.5 * size {
+                    return 0.0;
+                }
+                let step = delta.signum();
+                if sign == 0.0 {
+                    sign = step;
+                } else if step != sign {
+                    return 0.0;
+                }
+                moves += 1;
+            }
+            prev_y = Some(y);
         }
-        if sign == 0.0 {
-            sign = delta.signum();
-        } else if delta.signum() != sign {
-            return 0.0;
-        }
+    }
+    if moves == 0 || moves * 2 < chars.len() {
+        return 0.0;
     }
     if sign < 0.0 {
         90.0
@@ -1256,7 +1412,7 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     let colors: Vec<String> = text_chars.iter().map(|ch| ch.color.clone()).collect();
     cell.color = dominant(&colors);
 
-    cell.align = cell_alignment(&text_chars, bbox);
+    cell.align = cell_alignment(&text_chars, bbox, rotation != 0.0);
     cell.rotation = rotation;
 
     let left = text_chars

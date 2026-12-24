@@ -266,6 +266,28 @@ fn splits_columns_at_a_22pt_gutter() {
 }
 
 #[test]
+fn splits_very_wide_form_field_gaps_on_a_gutterless_page() {
+    // Four full-width rows keep column-gutter detection empty; on the fifth
+    // row a form-style label/value gap is far wider than any justified word
+    // space and must split into two segments without a space glyph between.
+    let mut chars = Vec::new();
+    for row in 0..4 {
+        let top = 100.0 + row as f64 * 20.0;
+        for i in 0..60 {
+            chars.push(ch("a", 50.0 + i as f64 * 5.0, top, 10.0, "Helvetica"));
+        }
+    }
+    chars.push(ch("A", 50.0, 200.0, 10.0, "Helvetica"));
+    chars.push(ch("B", 125.0, 200.0, 10.0, "Helvetica"));
+    let lines = lines_from_chars(&chars);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    assert!(
+        texts.contains(&"A") && texts.contains(&"B"),
+        "form gap must split: {texts:?}"
+    );
+}
+
+#[test]
 fn justified_word_gaps_are_not_column_gutters() {
     // Six full-width rows with 30pt word gaps (12pt type, as in the arctic
     // book) whose gap positions alternate between rows: no persistent empty

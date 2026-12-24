@@ -995,6 +995,192 @@ fn diagram_boxes_with_arrow_curves_are_not_a_table() {
 }
 
 #[test]
+fn stacked_horizontal_cell_text_is_not_rotated() {
+    let g = vec![
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 100.0, 0.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 100.0, 100.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 0.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [20.0, 0.0, 20.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 0.0, 100.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+    ];
+    // Two stacked, horizontally centered lines ("№" / "п/п") in a narrow
+    // cell; a slash's different ink box must not look like vertical text.
+    let mut chars = Vec::new();
+    let mut put = |text: &str, x: f64, top: f64, bottom: f64| {
+        let mut glyph = ch(text, x, top, 5.8);
+        glyph.bbox = [x, top, x + 1.6, bottom];
+        chars.push(glyph);
+    };
+    put("№", 9.2, 10.0, 15.0);
+    put("п", 7.6, 20.0, 25.0);
+    put("/", 9.4, 18.5, 25.0);
+    put("п", 11.1, 20.0, 25.0);
+    chars.push(ch("X", 50.0, 40.0, 5.8));
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    let cell = t.cells[0][0].as_ref().unwrap();
+    assert_eq!(cell.rotation, 0.0);
+    assert_eq!(cell.align, "center");
+}
+
+#[test]
+fn vertical_multiline_cell_glyphs_report_rotation() {
+    let g = vec![
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 200.0, 0.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 100.0, 200.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 0.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 0.0, 100.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [200.0, 0.0, 200.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+    ];
+    // Two side-by-side wrapped vertical lines, each written bottom-to-top.
+    let mut chars = Vec::new();
+    for (column, x) in [(0, 30.0), (1, 45.0)] {
+        for (row, y) in [(0, 90.0), (1, 79.0), (2, 68.0), (3, 57.0)] {
+            let mut glyph = ch("A", x, y, 10.0);
+            glyph.bbox = [x, y, x + 6.0, y + 6.0];
+            glyph.rotated = true;
+            glyph.text = ((b'A' + (column * 4 + row) as u8) as char).to_string();
+            chars.push(glyph);
+        }
+    }
+    chars.push(ch("4", 130.0, 40.0, 10.0));
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    let cell = t.cells[0][0].as_ref().unwrap();
+    assert_eq!(cell.rotation, 90.0);
+    assert_eq!(cell.text, "ABCDEFGH");
+    assert_eq!(cell.runs[0].text, "ABCDEFGH");
+}
+
+#[test]
+fn justified_multiline_cell_is_not_center_aligned() {
+    let g = vec![
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 400.0, 0.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 100.0, 400.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 0.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [200.0, 0.0, 200.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [400.0, 0.0, 400.0, 100.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+    ];
+    let mut chars = Vec::new();
+    // Left cell: two full-width lines and a short last line sharing the left
+    // edge -> justified, although the outer text gaps are symmetric.
+    for top in [10.0, 30.0] {
+        for x in [10.0, 70.0, 130.0, 185.0] {
+            chars.push(ch("A", x, top, 10.0));
+        }
+    }
+    for x in [10.0, 30.0, 50.0] {
+        chars.push(ch("B", x, 50.0, 10.0));
+    }
+    // Right cell: both lines share the same centre, different widths.
+    for x in (280..=315).step_by(5) {
+        chars.push(ch("C", x as f64, 10.0, 10.0));
+    }
+    for x in (265..=330).step_by(5) {
+        chars.push(ch("D", x as f64, 30.0, 10.0));
+    }
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    let left = t.cells[0][0].as_ref().unwrap();
+    let right = t.cells[0][1].as_ref().unwrap();
+    assert_eq!(left.align, "justify", "{left:?}");
+    assert_eq!(right.align, "center", "{right:?}");
+}
+
+#[test]
 fn vertical_cell_glyphs_report_bottom_to_top_rotation() {
     let g = vec![
         prim(

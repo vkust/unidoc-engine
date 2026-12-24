@@ -1493,7 +1493,7 @@ checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unidoc-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde_json",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "unidoc-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "image",
  "serde_json",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "unidoc-layout"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "image",
  "serde_json",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "unidoc-model"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "serde",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "unidoc-ocr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "image",
  "kamadak-exif",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "unidoc-pdf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "image",
  "lopdf",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "unidoc-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "unidoc-model",
 ]

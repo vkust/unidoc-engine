@@ -280,6 +280,49 @@ fn justifies_paragraphs_and_detects_first_line_indent() {
 }
 
 #[test]
+fn tight_line_boxes_with_normal_leading_stay_one_paragraph() {
+    // PDFium ink boxes are tight: a line with a descender is 9pt tall at 12pt
+    // type while the next line's ascenders start 20.5pt below. The 11.5pt
+    // bbox gap is normal leading, not a new paragraph.
+    let tight = |text: &str, x0: f64, top: f64, x1: f64| {
+        let mut value = line(text, x0, top, x1, 12.0, false);
+        value.bbox[3] = top + 9.0;
+        value
+    };
+    let lines = vec![
+        tight("Первый абзац начинается", 71.0, 100.0, 369.0),
+        tight("и продолжается до конца.", 50.0, 120.5, 369.0),
+        tight("Последняя строка абзаца.", 50.0, 141.0, 230.0),
+        tight("Второй абзац начинается", 71.0, 161.5, 369.0),
+    ];
+    let blocks = classify_lines(&lines, 419.5, 595.0);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0].lines.len(), 3);
+    assert_eq!(blocks[1].lines.len(), 1);
+}
+
+#[test]
+fn toc_page_number_segments_merge_into_their_leader_lines() {
+    let lines = vec![
+        line("ОГЛАВЛЕНИЕ", 50.0, 50.0, 136.0, 12.0, true),
+        line("ВВЕДЕНИЕ……………………", 61.0, 70.0, 335.0, 12.0, false),
+        line("5", 358.0, 70.2, 363.0, 12.0, false),
+        line("Глава 1 РАЗДЕЛ……………………", 61.0, 84.0, 335.0, 12.0, false),
+        line("9", 358.0, 84.2, 363.0, 12.0, false),
+        line("Глава", 61.0, 98.0, 100.0, 12.0, false),
+        line("2", 160.0, 98.2, 165.0, 12.0, false),
+        line("РАЗДЕЛ……………………", 240.0, 98.4, 335.0, 12.0, false),
+        line("15", 353.0, 98.2, 363.0, 12.0, false),
+    ];
+    let blocks = classify_lines(&lines, 419.5, 595.0);
+    assert_eq!(blocks.len(), 4, "{blocks:?}");
+    assert_eq!(blocks[1].lines.len(), 1);
+    assert_eq!(blocks[1].lines[0].text, "ВВЕДЕНИЕ…………………… 5");
+    assert_eq!(blocks[2].lines[0].text, "Глава 1 РАЗДЕЛ…………………… 9");
+    assert_eq!(blocks[3].lines[0].text, "Глава 2 РАЗДЕЛ…………………… 15");
+}
+
+#[test]
 fn toc_dot_leader_entries_stay_left_aligned_and_group_wrapped_titles() {
     let lines = vec![
         line("ОГЛАВЛЕНИЕ", 50.0, 50.0, 136.0, 12.0, true),
