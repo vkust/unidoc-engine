@@ -13,6 +13,13 @@ Dev-only helper; needs `reportlab`. Creates:
   lines (header + numeric rows) plus a short caption.
 - `tests/fixtures/prose_no_tables.pdf`: negative page with a letterhead rule,
   underlined heading, two-column prose and a single-cell frame; no tables.
+- `tests/fixtures/short_cells_layout.pdf`: negative page laid out as three
+  aligned columns of short words (author/affiliation or checklist-like); the
+  borderless heuristic must not turn it into a table.
+- `tests/fixtures/partial_outer_table.pdf`: normal table with only horizontal
+  outer rules (no outer vertical strokes) whose internal vertical dividers
+  vary per row (merged header/cells); it must stay one table, not split into
+  header/body fragments.
 
 The generated files are committed so Rust tests never need Python:
 
@@ -247,12 +254,100 @@ def make_prose_no_tables() -> None:
     pdf.save()
 
 
+def make_short_cells_layout() -> None:
+    path = FIXTURES / "short_cells_layout.pdf"
+    pdf = canvas.Canvas(str(path), pagesize=(PAGE_W, PAGE_H))
+    text(pdf, 50, 60, "Programme notes", size=13, bold=True)
+    columns = [70.0, 230.0, 390.0]
+    rows = [
+        ["Team", "Owner", "Phase"],
+        ["Research", "Alice", "Design"],
+        ["Platform", "Bob", "Build"],
+        ["Analysis", "Carol", "Review"],
+        ["Delivery", "Dave", "Launch"],
+        ["Support", "Erin", "Handover"],
+    ]
+    for row_index, row in enumerate(rows):
+        baseline = 120.0 + row_index * 18.0
+        for x, value in zip(columns, row):
+            text(pdf, x, baseline, value, size=10)
+    for index, value in enumerate(
+        [
+            "Generated automatically from the weekly delivery tracker.",
+            "Owners rotate between phases; contact the programme office for changes.",
+        ]
+    ):
+        text(pdf, 50, 290 + index * 16, value, size=10)
+    pdf.showPage()
+    pdf.save()
+
+
+def make_partial_outer_table() -> None:
+    path = FIXTURES / "partial_outer_table.pdf"
+    pdf = canvas.Canvas(str(path), pagesize=(PAGE_W, PAGE_H))
+    text(pdf, 50, 62, "Architecture comparison", size=13, bold=True)
+
+    x0, x1 = 80.0, 500.0
+    ys = [100.0, 118.0, 136.0, 154.0, 172.0, 190.0, 208.0, 226.0]
+    for y in ys:
+        line(pdf, x0, y, x1, y)
+    # No vertical rules at the outer edges x0/x1 (horizontal rules only).
+    dividers = [160.0, 240.0, 320.0, 400.0]
+    # Header row: all column dividers.
+    for x in dividers:
+        line(pdf, x, ys[0], x, ys[1])
+    # First body row spans the last three columns (only two dividers).
+    for x in dividers[:2]:
+        line(pdf, x, ys[1], x, ys[2])
+    # Middle body rows: all dividers.
+    for x in dividers:
+        line(pdf, x, ys[2], x, ys[6])
+    # Last row merges the final column.
+    for x in dividers[:3]:
+        line(pdf, x, ys[6], x, ys[7])
+
+    text(pdf, 88, 113, "Layer", size=9, bold=True)
+    text(pdf, 168, 113, "Output", size=9, bold=True)
+    text(pdf, 248, 113, "Small", size=9, bold=True)
+    text(pdf, 328, 113, "Base", size=9, bold=True)
+    text(pdf, 408, 113, "Wide", size=9, bold=True)
+    text(pdf, 88, 131, "conv1", size=9)
+    text(pdf, 168, 131, "112x112", size=9)
+    text(pdf, 250, 131, "7x7, 64, stride 2", size=9)
+    for row, (layer, output, a, b, c) in enumerate(
+        [
+            ("conv2", "56x56", "3x3, 64", "3x3, 64", "1x1, 64"),
+            ("conv3", "28x28", "3x3, 128", "3x3, 128", "1x1, 128"),
+            ("conv4", "14x14", "3x3, 256", "3x3, 256", "1x1, 256"),
+            ("conv5", "7x7", "3x3, 512", "3x3, 512", "1x1, 512"),
+        ],
+        start=2,
+    ):
+        baseline = ys[row] + 13
+        text(pdf, 88, baseline, layer, size=9)
+        text(pdf, 168, baseline, output, size=9)
+        text(pdf, 248, baseline, a, size=9)
+        text(pdf, 328, baseline, b, size=9)
+        text(pdf, 408, baseline, c, size=9)
+    text(pdf, 88, 221, "params", size=9)
+    text(pdf, 168, 221, "2.5M", size=9)
+    text(pdf, 248, 221, "5.2M", size=9)
+    text(pdf, 328, 221, "11.3M", size=9)
+    pdf.showPage()
+    pdf.save()
+
+
 def main() -> None:
     FIXTURES.mkdir(parents=True, exist_ok=True)
     make_form_grid()
     make_borderless_table()
     make_prose_no_tables()
-    print("wrote form_grid.pdf, borderless_table.pdf, prose_no_tables.pdf")
+    make_short_cells_layout()
+    make_partial_outer_table()
+    print(
+        "wrote form_grid.pdf, borderless_table.pdf, prose_no_tables.pdf, "
+        "short_cells_layout.pdf, partial_outer_table.pdf"
+    )
 
 
 if __name__ == "__main__":

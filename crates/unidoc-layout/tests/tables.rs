@@ -514,41 +514,36 @@ fn partial_border_grid_needs_only_one_internal_divider() {
 }
 
 #[test]
-fn split_ruled_groups_when_outer_vertical_boundary_changes() {
-    // Three stacked form sections sharing the left border: the right
-    // boundary moves from x=70 to x=40 to an open right edge at x=100.
+fn split_ruled_form_sections_when_rule_widths_change() {
+    // Three stacked form sections sharing the full-height left border; their
+    // supporting horizontal rules have genuinely distinct outer widths
+    // (0..70, 0..40, 0..100), as in the W-9 form's field blocks.
     let g = vec![
+        prim(GraphicKind::Line, [0.0, 0.0, 70.0, 0.0], "#000000", "", 0.5),
         prim(
             GraphicKind::Line,
-            [0.0, 0.0, 100.0, 0.0],
+            [0.0, 20.0, 70.0, 20.0],
             "#000000",
             "",
             0.5,
         ),
         prim(
             GraphicKind::Line,
-            [0.0, 20.0, 100.0, 20.0],
+            [0.0, 40.0, 70.0, 40.0],
             "#000000",
             "",
             0.5,
         ),
         prim(
             GraphicKind::Line,
-            [0.0, 40.0, 100.0, 40.0],
+            [0.0, 60.0, 40.0, 60.0],
             "#000000",
             "",
             0.5,
         ),
         prim(
             GraphicKind::Line,
-            [0.0, 60.0, 100.0, 60.0],
-            "#000000",
-            "",
-            0.5,
-        ),
-        prim(
-            GraphicKind::Line,
-            [0.0, 80.0, 100.0, 80.0],
+            [0.0, 80.0, 40.0, 80.0],
             "#000000",
             "",
             0.5,
@@ -576,7 +571,21 @@ fn split_ruled_groups_when_outer_vertical_boundary_changes() {
         ),
         prim(
             GraphicKind::Line,
+            [35.0, 0.0, 35.0, 40.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
             [70.0, 0.0, 70.0, 40.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [20.0, 40.0, 20.0, 80.0],
             "#000000",
             "",
             0.5,
@@ -590,37 +599,123 @@ fn split_ruled_groups_when_outer_vertical_boundary_changes() {
         ),
         prim(
             GraphicKind::Line,
-            [82.0, 80.0, 82.0, 120.0],
+            [50.0, 100.0, 50.0, 120.0],
             "#000000",
             "",
             0.5,
         ),
     ];
     let chars = vec![
-        ch("A", 10.0, 8.0, 10.0),
-        ch("B", 75.0, 8.0, 10.0),
-        ch("C", 10.0, 28.0, 10.0),
-        ch("D", 75.0, 28.0, 10.0),
-        ch("E", 10.0, 48.0, 10.0),
-        ch("F", 45.0, 48.0, 10.0),
-        ch("G", 10.0, 68.0, 10.0),
-        ch("H", 45.0, 68.0, 10.0),
-        ch("I", 10.0, 88.0, 10.0),
-        ch("J", 86.0, 88.0, 10.0),
-        ch("K", 10.0, 108.0, 10.0),
-        ch("L", 86.0, 108.0, 10.0),
+        ch("A", 5.0, 5.0, 8.0),
+        ch("B", 40.0, 5.0, 8.0),
+        ch("C", 5.0, 25.0, 8.0),
+        ch("D", 40.0, 25.0, 8.0),
+        ch("E", 5.0, 45.0, 8.0),
+        ch("F", 25.0, 45.0, 8.0),
+        ch("G", 5.0, 65.0, 8.0),
+        ch("H", 25.0, 65.0, 8.0),
+        ch("I", 5.0, 85.0, 8.0),
+        ch("J", 5.0, 105.0, 8.0),
+        ch("K", 55.0, 105.0, 8.0),
     ];
     let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
     assert_eq!(tables.len(), 3);
     let first = tables[0].table.as_ref().unwrap();
     assert_eq!(first.rows, vec![vec!["A", "B"], vec!["C", "D"]]);
-    assert_eq!(first.col_edges, vec![0.0, 70.0, 100.0]);
+    assert_eq!(first.col_edges, vec![0.0, 35.0, 70.0]);
     let second = tables[1].table.as_ref().unwrap();
-    assert_eq!(second.rows, vec![vec!["E", "F"], vec!["G", "H"]]);
-    assert_eq!(second.col_edges, vec![0.0, 40.0, 100.0]);
+    assert_eq!(second.rows.len(), 3);
+    assert_eq!(second.rows[0], vec!["E", "F"]);
+    assert_eq!(second.rows[1], vec!["G", "H"]);
+    assert_eq!(second.rows[2][0], "I");
+    assert_eq!(second.col_edges, vec![0.0, 20.0, 40.0]);
     let third = tables[2].table.as_ref().unwrap();
-    assert_eq!(third.rows, vec![vec!["I", "J"], vec!["K", "L"]]);
-    assert_eq!(third.col_edges, vec![0.0, 82.0, 100.0]);
+    assert_eq!(third.rows, vec![vec!["J", "K"]]);
+    assert_eq!(third.col_edges, vec![0.0, 50.0, 100.0]);
+}
+
+#[test]
+fn partial_border_table_with_only_one_outer_vertical_is_not_split() {
+    // Open right edge + a colspan row missing the only internal divider: the
+    // active vertical set changes, but the horizontal extent is constant, so
+    // this is one table with a merged cell.
+    let g = vec![
+        prim(
+            GraphicKind::Line,
+            [0.0, 0.0, 200.0, 0.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 20.0, 200.0, 20.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 40.0, 200.0, 40.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 60.0, 200.0, 60.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(GraphicKind::Line, [0.0, 0.0, 0.0, 60.0], "#000000", "", 0.5),
+        prim(
+            GraphicKind::Line,
+            [100.0, 0.0, 100.0, 20.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 40.0, 100.0, 60.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+    ];
+    let chars = vec![
+        ch("A", 10.0, 5.0, 10.0),
+        ch("B", 110.0, 5.0, 10.0),
+        ch("C", 10.0, 25.0, 10.0),
+        ch("D", 10.0, 45.0, 10.0),
+        ch("E", 110.0, 45.0, 10.0),
+    ];
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(t.cells[1][0].as_ref().unwrap().colspan, 2);
+    assert!(t.cells[1][1].is_none());
+}
+
+#[test]
+fn partial_outer_table_fixture_stays_one_table_with_merged_cells() {
+    let pdf = PdfDoc::open(&fixture("partial_outer_table.pdf")).unwrap();
+    let tables = extract_vector_tables(
+        &pdf.graphics(0).unwrap(),
+        &pdf.chars(0).unwrap(),
+        595.28,
+        841.89,
+    );
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.rows.len(), 7);
+    assert_eq!(t.col_edges, vec![80.0, 160.0, 240.0, 320.0, 400.0, 500.0]);
+    assert_eq!(t.rows[0], vec!["Layer", "Output", "Small", "Base", "Wide"]);
+    assert_eq!(t.cells[1][2].as_ref().unwrap().colspan, 3);
+    assert_eq!(t.rows[2][0], "conv2");
+    assert_eq!(t.cells[6][3].as_ref().unwrap().colspan, 2);
 }
 
 #[test]
@@ -714,6 +809,186 @@ fn prose_letterhead_underline_and_two_column_pages_have_no_tables() {
         ch("Heading", 50.0, 80.0, 10.0),
         ch("Body", 50.0, 120.0, 10.0),
         ch("text", 90.0, 120.0, 10.0),
+    ];
+    assert!(extract_vector_tables(&g, &chars, 595.0, 842.0).is_empty());
+}
+
+#[test]
+fn short_cell_three_column_layout_fixture_is_not_a_table() {
+    let pdf = PdfDoc::open(&fixture("short_cells_layout.pdf")).unwrap();
+    let tables = extract_vector_tables(
+        &pdf.graphics(0).unwrap(),
+        &pdf.chars(0).unwrap(),
+        595.28,
+        841.89,
+    );
+    assert!(tables.is_empty(), "{tables:?}");
+}
+
+#[test]
+fn plot_axes_gridlines_and_data_curves_are_not_a_table() {
+    let mut g = vec![
+        // White stroked plot frame (invisible on white paper).
+        prim(
+            GraphicKind::Rect,
+            [100.0, 100.0, 300.0, 220.0],
+            "#FFFFFF",
+            "",
+            0.5,
+        ),
+        // Left plot axis and horizontal grid lines.
+        prim(
+            GraphicKind::Line,
+            [100.0, 100.0, 100.0, 200.0],
+            "#000000",
+            "",
+            0.4,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 120.0, 300.0, 120.0],
+            "#000000",
+            "",
+            0.4,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 140.0, 300.0, 140.0],
+            "#000000",
+            "",
+            0.4,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 160.0, 300.0, 160.0],
+            "#000000",
+            "",
+            0.4,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 180.0, 300.0, 180.0],
+            "#000000",
+            "",
+            0.4,
+        ),
+        prim(
+            GraphicKind::Line,
+            [100.0, 200.0, 300.0, 200.0],
+            "#000000",
+            "",
+            0.4,
+        ),
+    ];
+    // Tick marks and chart data polylines/diagonals crossing the grid.
+    for x in [150.0, 200.0, 250.0] {
+        g.push(prim(
+            GraphicKind::Line,
+            [x, 190.0, x, 200.0],
+            "#000000",
+            "",
+            0.4,
+        ));
+    }
+    for index in 0..10 {
+        let offset = f64::from(index) * 2.0;
+        g.push(prim(
+            GraphicKind::Line,
+            [110.0 + offset, 195.0, 280.0, 115.0 + offset],
+            "#FF0000",
+            "",
+            1.0,
+        ));
+    }
+    let chars = vec![
+        ch("60", 110.0, 122.0, 8.0),
+        ch("50", 110.0, 142.0, 8.0),
+        ch("40", 110.0, 162.0, 8.0),
+    ];
+    assert!(extract_vector_tables(&g, &chars, 595.0, 842.0).is_empty());
+}
+
+#[test]
+fn white_stroked_frame_is_not_a_rule_boundary() {
+    let g = vec![
+        prim(
+            GraphicKind::Rect,
+            [0.0, 0.0, 200.0, 100.0],
+            "#FFFFFF",
+            "",
+            0.5,
+        ),
+        prim(
+            GraphicKind::Line,
+            [0.0, 50.0, 200.0, 50.0],
+            "#000000",
+            "",
+            0.5,
+        ),
+    ];
+    let chars = vec![ch("A", 10.0, 10.0, 10.0), ch("B", 10.0, 65.0, 10.0)];
+    assert!(extract_vector_tables(&g, &chars, 595.0, 842.0).is_empty());
+}
+
+#[test]
+fn diagram_boxes_with_arrow_curves_are_not_a_table() {
+    let g = vec![
+        // Two stacked boxes of a residual-block diagram connected by an arrow
+        // line; the boxes and arrow curves form a 3-row grid without filtering.
+        prim(
+            GraphicKind::Rect,
+            [100.0, 100.0, 200.0, 120.0],
+            "#020304",
+            "#FFFFFF",
+            0.7,
+        ),
+        prim(
+            GraphicKind::Rect,
+            [100.0, 130.0, 200.0, 150.0],
+            "#020304",
+            "#FFFFFF",
+            0.7,
+        ),
+        prim(
+            GraphicKind::Line,
+            [150.0, 120.0, 150.0, 130.0],
+            "#020304",
+            "",
+            0.7,
+        ),
+        prim(
+            GraphicKind::Curve,
+            [148.0, 118.0, 152.0, 122.0],
+            "#020304",
+            "",
+            0.7,
+        ),
+        prim(
+            GraphicKind::Line,
+            [146.0, 116.0, 154.0, 124.0],
+            "#020304",
+            "",
+            0.7,
+        ),
+        prim(
+            GraphicKind::Line,
+            [146.0, 124.0, 154.0, 116.0],
+            "#020304",
+            "",
+            0.7,
+        ),
+        prim(
+            GraphicKind::Curve,
+            [148.0, 128.0, 152.0, 132.0],
+            "#020304",
+            "",
+            0.7,
+        ),
+    ];
+    let chars = vec![
+        ch("weight", 110.0, 105.0, 9.0),
+        ch("layer", 150.0, 105.0, 9.0),
+        ch("relu", 110.0, 135.0, 9.0),
     ];
     assert!(extract_vector_tables(&g, &chars, 595.0, 842.0).is_empty());
 }

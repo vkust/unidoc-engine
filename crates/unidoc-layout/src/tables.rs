@@ -24,14 +24,18 @@ const CLUSTER_TOLERANCE: f64 = 1.0;
 const JOIN_TOLERANCE: f64 = 3.0;
 /// Rectangles with a thinner side are rules, not filled boxes.
 const THIN_RECT: f64 = 3.0;
+/// Minimum length of an axis-aligned line segment worth treating as a rule
+/// (plot ticks and tiny polyline fragments are shorter than this).
+const MIN_RULE_LENGTH: f64 = 2.0;
+/// A candidate grid containing at least this many diagonal/curve primitives
+/// inside its box is a figure diagram/plot axis, not a table.
+const PLOT_NOISE_LIMIT: usize = 4;
 /// Share of a row band/column band a divider must cover to count as present.
 const COVERAGE_MIN: f64 = 0.6;
 /// Characters within this distance outside a cell still belong to it.
 const CELL_PAD: f64 = 1.0;
-/// Borderless tables need at least this many aligned rows (3+ columns).
-const BORDERLESS_MIN_ROWS: usize = 3;
-/// Two-column borderless candidates need one more row of evidence.
-const BORDERLESS_MIN_ROWS_TWO_COLS: usize = 4;
+/// Borderless tables need at least this many aligned rows.
+const BORDERLESS_MIN_ROWS: usize = 4;
 /// Cells with more words than this are prose, not table cells.
 const BORDERLESS_MAX_CELL_WORDS: usize = 5;
 /// Borderless columns must be aligned to this tolerance (left or right).
@@ -279,6 +283,10 @@ fn coverage_in(intervals: &[(f64, f64)], low: f64, high: f64) -> f64 {
     total
 }
 
+fn has_visible_stroke(primitive: &GraphicPrimitive) -> bool {
+    !primitive.stroke_color.is_empty() && !is_white_hex(&primitive.stroke_color)
+}
+
 /// Convert primitives into horizontal/vertical rule segments.
 fn collect_segments(primitives: &[GraphicPrimitive]) -> (Vec<Horizontal>, Vec<Vertical>) {
     let mut horizontal = Vec::new();
@@ -293,7 +301,10 @@ fn collect_segments(primitives: &[GraphicPrimitive]) -> (Vec<Horizontal>, Vec<Ve
 
         match prim.kind {
             GraphicKind::Line => {
-                if prim.stroke_color.is_empty() || (width <= 0.5 && height <= 0.5) {
+                if !has_visible_stroke(prim)
+                    || width.max(height) < MIN_RULE_LENGTH
+                    || (width <= 0.5 && height <= 0.5)
+                {
                     continue;
                 }
                 if height <= CLUSTER_TOLERANCE && width > height {
@@ -313,7 +324,7 @@ fn collect_segments(primitives: &[GraphicPrimitive]) -> (Vec<Horizontal>, Vec<Ve
                 }
             }
             GraphicKind::Rect => {
-                let stroked = !prim.stroke_color.is_empty();
+                let stroked = has_visible_stroke(prim);
                 let filled = !prim.fill_color.is_empty() && !is_white_hex(&prim.fill_color);
                 if !stroked {
                     // Chromium/Word-style PDFs paint table rules as filled
@@ -558,16 +569,22 @@ fn grid_from_component(
 
 /// Consecutive row bands that share the same outer vertical borders.
 ///
-/// A ruled form can stack several independent grids in one connected drawing
-/// (the W-9 form has name fields, classification boxes, address fields and
-/// signature blocks sharing a left border). Splitting only when the *outer*
-/// vertical boundaries change keeps ordinary tables with missing internal
-/// dividers (merged cells) together.
+/// Horizontal extents of a row band's supporting rules. Sections of a ruled
+/// form have genuinely different outer widths (a partial inner rule ends
+/// before the shared outer edge), while a normal partial-border table keeps
+/// one constant horizontal extent across its rows even when internal vertical
+/// dividers disappear for merged cells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExtentKey {
+    left: f64,
+    right: f64,
+}
+
 #[derive(Debug, Clone)]
 struct RowGroup {
     start: usize,
     end: usize,
-    key: Option<(usize, usize)>,
+    key: Option<ExtentKey>,
     edges: Vec<usize>,
 }
 
@@ -577,28 +594,113 @@ fn row_active_edges(grid: &Grid, row: usize) -> Vec<usize> {
         .collect()
 }
 
-fn split_row_groups(grid: &Grid) -> Vec<RowGroup> {
-    let mut groups: Vec<RowGroup> = Vec::new();
-    for row in 0..grid.n_rows() {
-        let active = row_active_edges(grid, row);
-        if active.is_empty() {
-            // Row bands without any vertical rule inherit the previous group
-            // so an open-ended form section stays part of its table.
-            if let Some(last) = groups.last_mut() {
-                last.end = row;
-                continue;
-            }
-            groups.push(RowGroup {
-                start: row,
-                end: row,
-                key: None,
-                edges: Vec::new(),
-            });
+fn row_edge_extent(intervals: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let first = intervals.first()?;
+    let last = intervals.last()?;
+    Some((first.0, last.1))
+}
+
+fn vertical_span_coverage(intervals: &[(f64, f64)], top: f64, bottom: f64) -> f64 {
+    intervals
+        .iter()
+        .map(|&(start, end)| (end.min(bottom) - start.max(top)).max(0.0))
+        .sum()
+}
+
+/// Number of table sides (left/right) drawn as a continuous explicit outer
+/// vertical rule that matches the horizontal-rule extents. A closed table has
+/// two; a booktabs/partial-border table with only horizontal outer rules has
+/// zero; the W-9 form grid has one (a full-height left border with an open
+/// right edge).
+fn outer_vertical_borders(grid: &Grid) -> usize {
+    let Some(top) = grid.row_edges.first().copied() else {
+        return 0;
+    };
+    let bottom = grid.row_edges.last().copied().unwrap_or(top);
+    let span = bottom - top;
+    if !(span.is_finite() && span > 0.0) {
+        return 0;
+    }
+    let extents: Vec<(f64, f64)> = grid
+        .row_intervals
+        .iter()
+        .filter_map(|intervals| row_edge_extent(intervals))
+        .collect();
+    if extents.len() < 2 {
+        return 0;
+    }
+    let mut left_outer = false;
+    let mut right_outer = false;
+    for (edge, intervals) in grid.col_intervals.iter().enumerate() {
+        if vertical_span_coverage(intervals, top, bottom) < COVERAGE_MIN * span {
             continue;
         }
-        let key = Some((active[0], active[active.len() - 1]));
+        let x = grid.col_edges[edge];
+        let left_support = extents
+            .iter()
+            .filter(|(extent_left, _)| (extent_left - x).abs() <= CLUSTER_TOLERANCE)
+            .count();
+        let right_support = extents
+            .iter()
+            .filter(|(_, extent_right)| (extent_right - x).abs() <= CLUSTER_TOLERANCE)
+            .count();
+        if left_support >= 2 {
+            left_outer = true;
+        }
+        if right_support >= 2 {
+            right_outer = true;
+        }
+    }
+    usize::from(left_outer) + usize::from(right_outer)
+}
+
+fn extents_match(a: Option<ExtentKey>, b: Option<ExtentKey>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            (a.left - b.left).abs() <= CLUSTER_TOLERANCE
+                && (a.right - b.right).abs() <= CLUSTER_TOLERANCE
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn band_extent_key(grid: &Grid, row: usize) -> Option<ExtentKey> {
+    let (top_left, top_right) = row_edge_extent(grid.row_intervals.get(row)?)?;
+    let (bottom_left, bottom_right) = row_edge_extent(grid.row_intervals.get(row + 1)?)?;
+    let left = top_left.max(bottom_left);
+    let right = top_right.min(bottom_right);
+    if right > left {
+        Some(ExtentKey { left, right })
+    } else {
+        Some(ExtentKey {
+            left: top_left,
+            right: top_right,
+        })
+    }
+}
+
+fn split_row_groups(grid: &Grid) -> Vec<RowGroup> {
+    let row_count = grid.n_rows();
+    if row_count == 0 {
+        return Vec::new();
+    }
+    // Ordinary tables (closed outer frame or horizontal-rule-only outer
+    // borders) have merged cells whose internal dividers come and go; they
+    // must stay one table. Only a partially open form with a single outer
+    // vertical border is eligible for form-section splitting, and only when
+    // the supporting horizontal rules change their outer width between rows.
+    let allow_sections = outer_vertical_borders(grid) == 1;
+    let mut groups: Vec<RowGroup> = Vec::new();
+    for row in 0..row_count {
+        let active = row_active_edges(grid, row);
+        let key = if allow_sections {
+            band_extent_key(grid, row)
+        } else {
+            None
+        };
         if let Some(last) = groups.last_mut() {
-            if last.key == key {
+            if !allow_sections || extents_match(last.key, key) {
                 last.end = row;
                 for edge in active {
                     if !last.edges.contains(&edge) {
@@ -616,29 +718,30 @@ fn split_row_groups(grid: &Grid) -> Vec<RowGroup> {
         });
     }
 
-    // A trailing single row whose dividers are a subset of the previous group
-    // is a full-width merged continuation row (e.g. W-9 line 7 below the
+    // A truly trailing single row whose dividers are a subset of the previous
+    // group is a full-width merged continuation row (e.g. W-9 line 7 below the
     // two-column address fields), not a separate one-cell table.
-    let mut merged: Vec<RowGroup> = Vec::new();
-    for group in groups {
-        if let Some(previous) = merged.last_mut() {
-            if group.start == group.end
-                && group.edges.iter().all(|edge| previous.edges.contains(edge))
-            {
-                previous.end = group.end;
-                continue;
-            }
+    if groups.len() >= 2 {
+        let last_index = groups.len() - 1;
+        let is_subset = {
+            let last = &groups[last_index];
+            let previous = &groups[last_index - 1];
+            last.start == last.end && last.edges.iter().all(|edge| previous.edges.contains(edge))
+        };
+        if is_subset {
+            let last = groups.pop().expect("groups has at least two entries");
+            groups[last_index - 1].end = last.end;
         }
-        merged.push(group);
     }
-    merged
+    groups
 }
 
-/// Extreme x coordinates supported by horizontal-rule segment endpoints on at
-/// least two distinct row levels of the group. Partial-border tables draw
-/// horizontal rules (often split at dividers) without outer vertical strokes;
-/// their outer column boundaries are the leftmost/rightmost recurring
-/// endpoints. Single underlines and letterhead rules fail the two-row check.
+/// Extreme x coordinates supported by horizontal-rule segment endpoints on
+/// enough row levels of the group. Partial-border tables draw horizontal rules
+/// (often split at dividers) without outer vertical strokes; their outer
+/// column boundaries are the leftmost/rightmost recurring endpoints. Requiring
+/// support on at least two row levels and 60% of the group's boundary rules
+/// ignores stray underlines/plot axes while keeping partial-border tables.
 fn implicit_outer_boundaries(
     component: &Component,
     horizontal: &[Horizontal],
@@ -646,6 +749,7 @@ fn implicit_outer_boundaries(
     start_row: usize,
     end_row: usize,
 ) -> (Option<f64>, Option<f64>) {
+    let boundary_rows = end_row.saturating_sub(start_row) + 1;
     let mut points: Vec<(f64, usize)> = Vec::new();
     for &index in &component.horizontal {
         let segment = &horizontal[index];
@@ -675,7 +779,7 @@ fn implicit_outer_boundaries(
             }
             index += 1;
         }
-        if rows.len() >= 2 {
+        if rows.len() >= 2 && rows.len() * 5 >= boundary_rows * 3 {
             candidates.push(mean);
         }
     }
@@ -844,7 +948,7 @@ fn border_style(primitives: &[GraphicPrimitive], bbox: BBox) -> (String, f64) {
         }
         match prim.kind {
             GraphicKind::Line => {
-                if prim.stroke_color.is_empty() {
+                if !has_visible_stroke(prim) {
                     continue;
                 }
                 if prim.stroke_width.is_finite() && prim.stroke_width > 0.0 {
@@ -855,7 +959,7 @@ fn border_style(primitives: &[GraphicPrimitive], bbox: BBox) -> (String, f64) {
             GraphicKind::Rect => {
                 let width = x1 - x0;
                 let height = bottom - top;
-                if prim.stroke_color.is_empty() {
+                if !has_visible_stroke(prim) {
                     if prim.fill_color.is_empty() || is_white_hex(&prim.fill_color) {
                         continue;
                     }
@@ -875,7 +979,7 @@ fn border_style(primitives: &[GraphicPrimitive], bbox: BBox) -> (String, f64) {
                 }
             }
             GraphicKind::Curve => {
-                if prim.stroke_color.is_empty() {
+                if !has_visible_stroke(prim) {
                     continue;
                 }
                 colors.push(prim.stroke_color.clone());
@@ -1190,11 +1294,11 @@ pub fn extract_vector_tables(
     _page_height: f64,
 ) -> Vec<Block> {
     let mut blocks = extract_grid_tables(primitives, chars);
-    let table_boxes: Vec<BBox> = blocks.iter().map(|block| block.bbox).collect();
-    let remaining: Vec<PdfChar> = if table_boxes.is_empty() {
-        chars.to_vec()
+    if blocks.is_empty() {
+        blocks.extend(extract_borderless_tables(chars));
     } else {
-        chars
+        let table_boxes: Vec<BBox> = blocks.iter().map(|block| block.bbox).collect();
+        let remaining: Vec<PdfChar> = chars
             .iter()
             .filter(|ch| {
                 let cx = (ch.bbox[0] + ch.bbox[2]) / 2.0;
@@ -1204,9 +1308,9 @@ pub fn extract_vector_tables(
                     .any(|bbox| point_in_bbox(bbox, cx, cy, 0.5))
             })
             .cloned()
-            .collect()
-    };
-    blocks.extend(extract_borderless_tables(&remaining));
+            .collect();
+        blocks.extend(extract_borderless_tables(&remaining));
+    }
 
     blocks.sort_by(|a, b| {
         a.bbox[1]
@@ -1216,6 +1320,53 @@ pub fn extract_vector_tables(
             .then_with(|| a.bbox[2].total_cmp(&b.bbox[2]))
     });
     blocks
+}
+
+fn grid_bbox(grid: &Grid) -> Option<BBox> {
+    let bbox = [
+        *grid.col_edges.first()?,
+        *grid.row_edges.first()?,
+        *grid.col_edges.last()?,
+        *grid.row_edges.last()?,
+    ];
+    bbox.iter().all(|value| value.is_finite()).then_some(bbox)
+}
+
+/// Chart/plot axes, gridlines and legend boxes can form a rule grid. Reject a
+/// candidate when its box contains a cluster of diagonal line segments or
+/// curves (plot data); real tables contain glyphs, not drawing curves.
+fn is_plot_or_figure_region(primitives: &[GraphicPrimitive], bbox: BBox) -> bool {
+    let mut noise = 0usize;
+    for prim in primitives {
+        let noisy = match prim.kind {
+            GraphicKind::Curve => true,
+            GraphicKind::Line => {
+                if !has_visible_stroke(prim) {
+                    false
+                } else if let Some([x0, top, x1, bottom]) = normalized_bbox(prim.bbox) {
+                    (x1 - x0) > CLUSTER_TOLERANCE && (bottom - top) > CLUSTER_TOLERANCE
+                } else {
+                    false
+                }
+            }
+            GraphicKind::Rect => false,
+        };
+        if !noisy {
+            continue;
+        }
+        let Some([x0, top, x1, bottom]) = normalized_bbox(prim.bbox) else {
+            continue;
+        };
+        let cx = (x0 + x1) / 2.0;
+        let cy = (top + bottom) / 2.0;
+        if point_in_bbox(&bbox, cx, cy, 2.0) {
+            noise += 1;
+            if noise >= PLOT_NOISE_LIMIT {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_grid_tables(primitives: &[GraphicPrimitive], chars: &[PdfChar]) -> Vec<Block> {
@@ -1240,6 +1391,11 @@ fn extract_grid_tables(primitives: &[GraphicPrimitive], chars: &[PdfChar]) -> Ve
                 continue;
             };
             let grid = collapse_thin_empty_rows(grid, chars);
+            if let Some(bbox) = grid_bbox(&grid) {
+                if is_plot_or_figure_region(primitives, bbox) {
+                    continue;
+                }
+            }
             if let Some(block) = table_block_from_grid(&grid, &fills, primitives, chars) {
                 blocks.push(block);
             }
@@ -1396,6 +1552,24 @@ fn numeric_like(text: &str) -> bool {
     cleaned.parse::<f64>().is_ok()
 }
 
+/// Strong numeric evidence for a borderless column: a number with decimals,
+/// grouping, currency or a unit/percent suffix. Plain small integers are
+/// common in short-cell lists (checklists, numbered affiliations) and must
+/// not by themselves make a layout a table.
+fn strong_numeric_like(text: &str) -> bool {
+    if !numeric_like(text) {
+        return false;
+    }
+    let trimmed = text.trim();
+    trimmed.starts_with(['$', '€', '£'])
+        || trimmed.contains('.')
+        || trimmed.contains(',')
+        || matches!(
+            trimmed.chars().last(),
+            Some('%' | 'M' | 'K' | 'B' | 'x' | 'X')
+        )
+}
+
 #[derive(Debug, Clone)]
 struct BorderlessCell {
     text: String,
@@ -1520,6 +1694,12 @@ fn borderless_row(cells: &[BorderlessCell]) -> Option<Vec<BorderlessCell>> {
 }
 
 /// Verify aligned columns across a run of candidate rows.
+///
+/// Borderless layouts are easy to hallucinate from aligned short cells
+/// (three-column author/affiliation blocks, checklists, multi-column lists),
+/// so acceptance requires strong numeric evidence: a right-aligned column in
+/// which at least 60% of cells carry decimals, currency, percent or a unit
+/// suffix (plain integer lists do not qualify), plus at least four rows.
 fn valid_borderless_run(run: &[Vec<BorderlessCell>]) -> bool {
     let Some(first) = run.first() else {
         return false;
@@ -1528,14 +1708,10 @@ fn valid_borderless_run(run: &[Vec<BorderlessCell>]) -> bool {
     if cols < 2 || run.iter().any(|row| row.len() != cols) {
         return false;
     }
-    let min_rows = if cols == 2 {
-        BORDERLESS_MIN_ROWS_TWO_COLS
-    } else {
-        BORDERLESS_MIN_ROWS
-    };
-    if run.len() < min_rows {
+    if run.len() < BORDERLESS_MIN_ROWS {
         return false;
     }
+    let mut has_strong_numeric_column = false;
     for col in 0..cols {
         let left_min = run
             .iter()
@@ -1558,6 +1734,15 @@ fn valid_borderless_run(run: &[Vec<BorderlessCell>]) -> bool {
         if !left_aligned && !right_aligned {
             return false;
         }
+        if right_aligned {
+            let strong_numeric = run
+                .iter()
+                .filter(|row| strong_numeric_like(&row[col].text))
+                .count();
+            if strong_numeric * 5 >= run.len() * 3 {
+                has_strong_numeric_column = true;
+            }
+        }
         if col + 1 < cols {
             let column_right = right_max;
             let next_left = run
@@ -1569,21 +1754,7 @@ fn valid_borderless_run(run: &[Vec<BorderlessCell>]) -> bool {
             }
         }
     }
-    if cols == 2 {
-        // Two columns alone are easy to confuse with prose; require a
-        // numeric/short-value column (headers may be the only text cell).
-        let numeric_column = (0..cols).any(|col| {
-            let numeric = run
-                .iter()
-                .filter(|row| numeric_like(&row[col].text))
-                .count();
-            numeric * 5 >= run.len() * 3
-        });
-        if !numeric_column {
-            return false;
-        }
-    }
-    true
+    has_strong_numeric_column
 }
 
 fn borderless_table_block(run: &[Vec<BorderlessCell>], chars: &[PdfChar]) -> Option<Block> {
@@ -1638,15 +1809,48 @@ fn borderless_table_block(run: &[Vec<BorderlessCell>], chars: &[PdfChar]) -> Opt
     }
     row_edges.push(last);
 
+    let mut col_left_aligned = vec![false; cols];
+    let mut col_right_aligned = vec![false; cols];
+    let mut col_numeric = vec![false; cols];
+    for col in 0..cols {
+        let left_min = run
+            .iter()
+            .map(|row| row[col].bbox[0])
+            .fold(f64::INFINITY, f64::min);
+        let left_max = run
+            .iter()
+            .map(|row| row[col].bbox[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let right_min = run
+            .iter()
+            .map(|row| row[col].bbox[2])
+            .fold(f64::INFINITY, f64::min);
+        let right_max = run
+            .iter()
+            .map(|row| row[col].bbox[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        col_left_aligned[col] = left_max - left_min <= BORDERLESS_ALIGN_TOLERANCE;
+        col_right_aligned[col] = right_max - right_min <= BORDERLESS_ALIGN_TOLERANCE;
+        let strong_numeric = run
+            .iter()
+            .filter(|row| strong_numeric_like(&row[col].text))
+            .count();
+        col_numeric[col] = strong_numeric * 5 >= run.len() * 3;
+    }
+
     let mut cells: Vec<Vec<Option<TableCell>>> = vec![vec![None; cols]; rows_count];
     let mut rows: Vec<Vec<String>> = vec![vec![String::new(); cols]; rows_count];
     for row in 0..rows_count {
         let mut non_empty = 0usize;
         for col in 0..cols {
+            // Cell boxes hug the cell content horizontally instead of starting
+            // in the previous column's gutter; column edges still span the
+            // full table width.
+            let content = run[row][col].bbox;
             let bbox = [
-                col_edges[col],
+                content[0] - BORDERLESS_PAD,
                 row_edges[row],
-                col_edges[col + 1],
+                content[2] + BORDERLESS_PAD,
                 row_edges[row + 1],
             ];
             let mut cell = TableCell {
@@ -1656,6 +1860,11 @@ fn borderless_table_block(run: &[Vec<BorderlessCell>], chars: &[PdfChar]) -> Opt
                 ..TableCell::default()
             };
             fill_cell_text(&mut cell, bbox, chars);
+            if col_right_aligned[col] && (!col_left_aligned[col] || col_numeric[col]) {
+                cell.align = "right".to_string();
+            } else if col_left_aligned[col] {
+                cell.align = "left".to_string();
+            }
             if !cell.text.trim().is_empty() {
                 non_empty += 1;
                 rows[row][col] = cell.text.clone();
@@ -1689,10 +1898,11 @@ fn borderless_table_block(run: &[Vec<BorderlessCell>], chars: &[PdfChar]) -> Opt
 
 /// Detect borderless tables from strongly aligned columns of short cells.
 ///
-/// Conservative on purpose: at least three aligned rows and three columns
-/// (or four rows, two columns with a numeric/short-value column), aligned
-/// left or right edges per column, short cell text and clear gutters. Prose
-/// paragraphs and two-column pages are rejected.
+/// Conservative on purpose: at least four aligned rows and two columns,
+/// aligned left or right edges per column, short cell text, clear gutters,
+/// and a right-aligned column with strong numeric evidence (decimals,
+/// currency, percent or unit suffixes). Prose paragraphs, two-column pages and
+/// short-cell three-column layouts (authors, checklists) are rejected.
 fn extract_borderless_tables(chars: &[PdfChar]) -> Vec<Block> {
     if chars.is_empty() {
         return Vec::new();
@@ -1762,15 +1972,21 @@ mod tests {
         assert!(!numeric_like("Total"));
         assert!(!numeric_like(""));
         assert!(!numeric_like("12 units"));
+        assert!(strong_numeric_like("12.4"));
+        assert!(strong_numeric_like("31%"));
+        assert!(strong_numeric_like("$1,200"));
+        assert!(!strong_numeric_like("12"));
+        assert!(!strong_numeric_like("Total"));
     }
 
     #[test]
-    fn borderless_rows_need_three_aligned_short_columns() {
+    fn borderless_rows_need_four_rows_with_strong_numeric_evidence() {
         let mut chars = Vec::new();
         for (row, values) in [
             ["Item", "Q1", "Q2"],
-            ["Alpha", "12", "34"],
-            ["Beta", "56", "78"],
+            ["Alpha", "12.5", "34.5"],
+            ["Beta", "56.5", "78.5"],
+            ["Gamma", "90.5", "12.5"],
         ]
         .iter()
         .enumerate()
@@ -1783,12 +1999,33 @@ mod tests {
         let tables = extract_borderless_tables(&chars);
         assert_eq!(tables.len(), 1);
         let table = tables[0].table.as_ref().unwrap();
-        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows.len(), 4);
         assert_eq!(table.rows[0], vec!["Item", "Q1", "Q2"]);
-        assert_eq!(table.rows[2], vec!["Beta", "56", "78"]);
-        assert_eq!(table.cells.len(), 3);
+        assert_eq!(table.rows[3], vec!["Gamma", "90.5", "12.5"]);
+        assert_eq!(table.cells.len(), 4);
         assert_eq!(table.cells[0].len(), 3);
         assert_eq!(table.border_color, "");
+    }
+
+    #[test]
+    fn borderless_rows_reject_short_cell_three_column_layout() {
+        let mut chars = Vec::new();
+        for row in 0..5 {
+            let top = 100.0 + row as f64 * 16.0;
+            for (word, x) in [("Research", 50.0), ("Alice", 150.0), ("Design", 250.0)] {
+                chars.push(glyph(word, x, top, 10.0));
+            }
+        }
+        assert!(extract_borderless_tables(&chars).is_empty());
+        // Plain small integers in a checklist-like column are not evidence.
+        let mut checklist = Vec::new();
+        for row in 0..5 {
+            let top = 100.0 + row as f64 * 16.0;
+            checklist.push(glyph(&(row + 1).to_string(), 50.0, top, 10.0));
+            checklist.push(glyph("Task", 150.0, top, 10.0));
+            checklist.push(glyph("Open", 250.0, top, 10.0));
+        }
+        assert!(extract_borderless_tables(&checklist).is_empty());
     }
 
     #[test]

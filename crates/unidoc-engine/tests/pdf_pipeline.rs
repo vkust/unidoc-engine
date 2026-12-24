@@ -554,6 +554,50 @@ fn borderless_table_fixture_extracts_table_and_prose_stays_table_free() {
     let text = join_text(&prose);
     assert!(text.contains("ACME Research Institute"), "{text}");
     assert!(text.contains("Draft for internal review"), "{text}");
+
+    let short_cells =
+        parse_pdf(&fixture("short_cells_layout.pdf"), &ParseOptions::default()).unwrap();
+    assert!(short_cells.pages[0]
+        .blocks
+        .iter()
+        .all(|b| b.kind != BlockKind::Table));
+    let short_text = join_text(&short_cells);
+    assert!(short_text.contains("Programme notes"), "{short_text}");
+    assert!(short_text.contains("Research") && short_text.contains("Handover"));
+}
+
+#[test]
+fn partial_outer_table_fixture_stays_one_table() {
+    let doc = parse_pdf(
+        &fixture("partial_outer_table.pdf"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let tables: Vec<_> = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Table)
+        .collect();
+    assert_eq!(tables.len(), 1);
+    let table = tables[0].table.as_ref().unwrap();
+    assert_eq!(table.rows.len(), 7);
+    assert_eq!(
+        table.rows[0],
+        vec!["Layer", "Output", "Small", "Base", "Wide"]
+    );
+    assert_eq!(table.rows[2][0], "conv2");
+    let paragraphs: String = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind != BlockKind::Table)
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        paragraphs.contains("Architecture comparison"),
+        "{paragraphs}"
+    );
+    assert!(!paragraphs.contains("conv2"), "{paragraphs}");
 }
 
 #[test]
