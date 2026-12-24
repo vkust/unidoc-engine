@@ -4,13 +4,17 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: actions/setup-python@v5
         with:
@@ -21,22 +25,37 @@ jobs:
           key: unidoc-models-${{ hashFiles('models/manifest.json') }}
       - name: Fetch verified OCR models
         run: python scripts/fetch_models.py --out models
-      - name: Fetch ONNX Runtime
+      - name: Fetch and verify ONNX Runtime 1.31.0
         shell: pwsh
         run: |
           $version = "1.31.0"
+          $expectedSha256 = "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195"
+          $archive = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$version.zip"
           $url = "https://github.com/microsoft/onnxruntime/releases/download/v$version/onnxruntime-win-x64-$version.zip"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\ort.zip"
-          Expand-Archive -Path "$env:RUNNER_TEMP\ort.zip" -DestinationPath "$env:RUNNER_TEMP\ort" -Force
-          $lib = "$env:RUNNER_TEMP\ort\onnxruntime-win-x64-$version\lib"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actualSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "ONNX Runtime $version zip SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          Write-Host "ONNX Runtime $version zip verified: sha256 $actualSha256"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ort"
+          Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+          $lib = Join-Path $extractDir "onnxruntime-win-x64-$version\lib"
+          if (-not (Test-Path -LiteralPath (Join-Path $lib "onnxruntime.dll") -PathType Leaf)) {
+            throw "onnxruntime.dll not found in $lib after extraction"
+          }
           "ORT_DYLIB_PATH=$lib\onnxruntime.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ORT_LIB_PATH=$lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $lib | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - run: cargo fmt --check
+      - name: Check release version metadata
+        run: python scripts/check_version.py
+      - run: cargo fmt --all -- --check
       - name: Verify layout dependency boundary
         shell: pwsh
         run: ./scripts/check_layout_deps.ps1
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace --locked
         env:
           UNIDOC_MODELS_DIR: ${{ github.workspace }}/models
 

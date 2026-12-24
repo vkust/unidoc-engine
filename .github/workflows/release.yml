@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows x64 package
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: unidoc-models-${{ hashFiles('models/manifest.json') }}
+      - name: Resolve and check version against tag
+        id: version
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ("$env:REF_TYPE" -eq "tag") {
+            python scripts/check_version.py --expected "$env:REF_NAME"
+            if ($LASTEXITCODE -ne 0) { throw "release version does not match tag $env:REF_NAME" }
+            $version = $env:REF_NAME.Substring(1)
+          } else {
+            $version = (python scripts/check_version.py --print).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "version check failed" }
+            python scripts/check_version.py
+            if ($LASTEXITCODE -ne 0) { throw "version check failed" }
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "release version: $version"
+      - name: Fetch verified OCR models
+        run: python scripts/fetch_models.py --out models
+      - name: Fetch and verify ONNX Runtime 1.31.0
+        shell: pwsh
+        run: |
+          $version = "1.31.0"
+          $expectedSha256 = "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195"
+          $archive = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$version.zip"
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$version/onnxruntime-win-x64-$version.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actualSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "ONNX Runtime $version zip SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          Write-Host "ONNX Runtime $version zip verified: sha256 $actualSha256"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ort"
+          Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+          $lib = Join-Path $extractDir "onnxruntime-win-x64-$version\lib"
+          if (-not (Test-Path -LiteralPath (Join-Path $lib "onnxruntime.dll") -PathType Leaf)) {
+            throw "onnxruntime.dll not found in $lib after extraction"
+          }
+          "ORT_DYLIB_PATH=$lib\onnxruntime.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ORT_LIB_PATH=$lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $lib | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: cargo fmt --all -- --check
+      - name: Verify layout dependency boundary
+        shell: pwsh
+        run: ./scripts/check_layout_deps.ps1
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace --locked
+        env:
+          UNIDOC_MODELS_DIR: ${{ github.workspace }}/models
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - name: License and advisory policy
+        run: cargo deny check licenses bans advisories
+      - name: Build release binary
+        run: cargo build --release --locked -p unidoc-cli
+      - name: Package release archive
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version "${{ steps.version.outputs.version }}" -OrtLibPath $env:ORT_LIB_PATH
+      - name: Verify release archive
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $archive = "dist/unidoc-engine-$env:VERSION-windows-x64.zip"
+          python scripts/verify_package.py $archive --version "$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "package verification failed" }
+          $size = (Get-Item -LiteralPath $archive).Length
+          if ($size -gt 104857600) {
+            throw "archive is $size bytes, above the 104857600-byte (100 MiB) limit"
+          }
+          Get-Content -LiteralPath "$archive.sha256"
+      - name: Smoke test packaged executable
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $archive = "dist/unidoc-engine-$env:VERSION-windows-x64.zip"
+          $smoke = Join-Path $env:RUNNER_TEMP "unidoc-smoke"
+          if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Recurse -Force }
+          Expand-Archive -Path $archive -DestinationPath $smoke -Force
+          if ($env:ORT_LIB_PATH) {
+            $env:PATH = (($env:PATH -split ";") | Where-Object { $_ -ne $env:ORT_LIB_PATH }) -join ";"
+          }
+          Remove-Item Env:PDFIUM_PATH, Env:ORT_DYLIB_PATH, Env:ORT_LIB_PATH, Env:UNIDOC_MODELS_DIR -ErrorAction SilentlyContinue
+          $exe = Join-Path $smoke "unidoc-engine.exe"
+          $version = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne "unidoc-engine $env:VERSION") {
+            throw "packaged --version mismatch: '$version'"
+          }
+          $digitalOut = Join-Path $smoke "digital.json"
+          & $exe parse "tests/fixtures/corpus/01_digital_report.pdf" --json -o $digitalOut
+          if ($LASTEXITCODE -ne 0) { throw "packaged digital parse failed with exit code $LASTEXITCODE" }
+          $digital = Get-Content -LiteralPath $digitalOut -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($digital.schema -ne "pdftoall-document/1" -or @($digital.pages).Count -ne 2) {
+            throw "packaged digital parse returned unexpected JSON"
+          }
+          $scanOut = Join-Path $smoke "scan.json"
+          & $exe parse "tests/fixtures/corpus/05_scan_cyrillic.pdf" --json -o $scanOut
+          if ($LASTEXITCODE -ne 0) { throw "packaged scan parse failed with exit code $LASTEXITCODE" }
+          $scan = Get-Content -LiteralPath $scanOut -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $scan.scanned) { throw "packaged scan parse did not detect a scan" }
+          Write-Host "packaged smoke OK: $version (digital 2 pages, scan OCR)"
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unidoc-engine-windows-x64
+          path: |
+            dist/unidoc-engine-${{ steps.version.outputs.version }}-windows-x64.zip
+            dist/unidoc-engine-${{ steps.version.outputs.version }}-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unidoc-engine-windows-x64
+          path: dist
+      - name: Verify checksum file
+        shell: bash
+        run: |
+          cd dist
+          ls -l
+          sha256sum -c *.zip.sha256
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.zip dist/*.zip.sha256 \
+            --title "UniDoc Engine $TAG" \
+            --generate-notes \
+            --verify-tag

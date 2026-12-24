@@ -12,8 +12,9 @@ PPTX / Markdown.
 
 Дизайн и спецификация:
 [docs/superpowers/specs/2026-12-23-rust-universal-engine-design.md](https://github.com/vkust/PdfToAll/blob/4d38724/docs/superpowers/specs/2026-12-23-rust-universal-engine-design.md).
-Результаты бенчмарков, гейтов, упаковки и замеров холодного старта/RAM:
-[docs/benchmark.md](docs/benchmark.md).
+Результаты бенчмарков, гейтов, упаковки и замеров холодного старта/RAM — в
+репозитории: [docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md)
+(в zip-пакет не входит, см. «Упаковка»). Текущая версия — `0.2.0`.
 
 ## Структура
 
@@ -45,10 +46,10 @@ $env:CARGO_TARGET_DIR = "$env:TEMP\opencode\unidoc-target"
 cd C:\Users\vkust\Yandex.Disk\projects\unidoc-engine
 
 & $cargo fmt --all -- --check
-& $cargo clippy --workspace --all-targets -- -D warnings
-& $cargo test --workspace
+& $cargo clippy --locked --workspace --all-targets -- -D warnings
+& $cargo test --workspace --locked
 & $cargo deny check licenses bans advisories
-& $cargo build --release -p unidoc-cli
+& $cargo build --release --locked -p unidoc-cli
 ```
 
 Для тестов и OCR-рантайма нужен ONNX Runtime 1.31.0. Крейт `ort` собран с
@@ -62,10 +63,38 @@ $env:ORT_DYLIB_PATH = "$ort\onnxruntime.dll"
 $env:PATH = "$ort;$env:PATH"
 ```
 
-В CI (`.github/workflows/ci.yml`) ONNX Runtime 1.31.0 скачивается и
-распаковывается, после чего `ORT_DYLIB_PATH` и `PATH` выставляются для
-`cargo test`. `pdfium.dll` для exe, собранного не через упаковку, берётся из
-кэша `pdfium-bundled` или из каталога рядом с exe.
+В CI (`.github/workflows/ci.yml`) официальный архив ONNX Runtime 1.31.0
+(`onnxruntime-win-x64-1.31.0.zip`, SHA-256
+`3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195`)
+скачивается, сверяется по SHA-256 до распаковки, после чего выставляются
+`ORT_DYLIB_PATH`, `ORT_LIB_PATH` и `PATH` для сборки и `cargo test --locked`.
+`pdfium.dll` для exe, собранного не через упаковку, берётся из кэша
+`pdfium-bundled` или из каталога рядом с exe.
+
+## CI и релиз
+
+- `.github/workflows/ci.yml` (push/pull_request, права `contents: read`):
+  Windows-job проверяет модели (`scripts/fetch_models.py --out models`),
+  качает и сверяет ONNX Runtime 1.31.0 по SHA-256, валидирует версию
+  (`scripts/check_version.py`), запускает `cargo fmt --all -- --check`,
+  `scripts/check_layout_deps.ps1`, `cargo clippy --locked --workspace --all-targets -- -D warnings`
+  и `cargo test --workspace --locked`; отдельный Linux-job —
+  `cargo deny check licenses bans advisories`.
+- `.github/workflows/release.yml` (теги `v*`, плюс ручной `workflow_dispatch`
+  для сборки без публикации): версия тега (`v0.2.0` → `0.2.0`) сверяется с
+  версией всех workspace-крейтов и `Cargo.lock` через
+  `scripts/check_version.py`, затем на Windows x64 MSVC выполняются
+  fmt/clippy/test/cargo-deny, release-сборка и
+  `scripts/package.ps1 -Version <ver> -OrtLibPath <ort lib>`. Готовый архив
+  проверяется `scripts/verify_package.py`, загружается как artifact
+  (`unidoc-engine-<ver>-windows-x64.zip` и `.sha256`), а при push тега
+  отдельный job с правом `contents: write` публикует GitHub Release с обоими
+  файлами через `gh release create`.
+- URL релизного ассета:
+  `https://github.com/vkust/unidoc-engine/releases/download/v<ver>/unidoc-engine-<ver>-windows-x64.zip`
+  и `.zip.sha256`. PdfToAll-установщик (Task 9/11) закрепляет этот URL и
+  SHA-256 из `.sha256`; локальная GNU-сборка отличается по байтам и SHA-256 от
+  CI MSVC-сборки, поэтому пиновать нужно только артефакт релиза.
 
 ## Модели OCR
 
@@ -87,23 +116,49 @@ python scripts\fetch_models.py --out models
 
 ```powershell
 $env:ORT_LIB_PATH = "$env:TEMP\opencode\ort-win-x64-1.31.0\onnxruntime-win-x64-1.31.0\lib"
-powershell -File scripts\package.ps1 -Version 0.1.0 -OrtLibPath $env:ORT_LIB_PATH
+powershell -File scripts\package.ps1 -Version 0.2.0 -OrtLibPath $env:ORT_LIB_PATH
+python scripts\verify_package.py dist\unidoc-engine-0.2.0-windows-x64.zip --version 0.2.0
 ```
 
-Скрипт собирает release-бинарник, проверяет `--version` и каждый файл
-`models/manifest.json` по размеру и SHA-256, кладёт в архив:
+Скрипт проверяет, что `-Version` — строгий SemVer (по умолчанию берётся из
+`crates/unidoc-cli/Cargo.toml`) и точно совпадает с выводом
+`unidoc-engine --version` (`unidoc-engine 0.2.0`), собирает release-бинарник
+(`cargo build --release --locked -p unidoc-cli`), требует у каждой записи
+`models/manifest.json` поля `file`, `bytes`, `sha256`, `source`, `license` и
+сверяет размер и SHA-256 каждого файла. Затем он кладёт в архив 18 файлов
+(имена записей — только с `/`):
 
 - `unidoc-engine.exe`, `onnxruntime.dll`, `onnxruntime_providers_shared.dll`,
   `pdfium.dll`;
-- `LICENSE`, `README.md`, `models/manifest.json`, `models/README.md` и все
-  файлы моделей из manifest.
+- `LICENSE`, `THIRD_PARTY_LICENSES.txt`, `README.md`, `docs/licenses.md`;
+- `models/manifest.json`, `models/README.md` и все 8 файлов моделей/словарей
+  из manifest (включая fallback `rec_en.onnx` и `en_dict.txt`).
 
-Результат — `dist/unidoc-engine-<version>-windows-x64.zip` (каталог `dist/`
-в `.gitignore`). Скрипт печатает число записей, размер и SHA-256, проверяет
-наличие обязательных файлов и завершается ошибкой, если архив больше
-104 857 600 Б (100 MiB). Готовый архив самодостаточен: после распаковки в
-любой каталог `unidoc-engine.exe` работает без репозитория и без переменных
-окружения (модели и DLL лежат рядом).
+`docs/benchmark.md` намеренно не входит в архив: он фиксирует размер и
+SHA-256 самого архива, поэтому остаётся в репозитории (ссылка из README —
+на GitHub). Скрипт проверяет, что `THIRD_PARTY_LICENSES.txt` перечисляет все
+файлы моделей, а относительные ссылки в `README.md` и `docs/licenses.md`
+ведут на файлы внутри архива.
+
+`pdfium.dll` ищется так: `-PdfiumDll`, затем `PDFIUM_PATH`/`PDFIUM_LIB_PATH`,
+затем кэш `pdfium-bundled` (`PDFIUM_BUNDLED_CACHE_DIR`, `XDG_CACHE_HOME` или
+`~/.cache/pdfium-bundled/pdfium-8066/pdfium.dll`); если файла нет, скрипт
+запускает собранный exe на цифровом PDF, чтобы встроенная в бинарник копия
+PDFium (`pdfium-bundled/bundled`) распаковалась в кэш. Найденный файл
+сверяется с закреплённым SHA-256
+`d42c452a4cf8ca19a87e9c659d4e05035be742c21696ac13431cf73ac1bbf14b`
+(pdfium-8066, windows/x86_64). В CI отдельный `pdfium.dll` скачивать не нужно.
+
+Результат — `dist/unidoc-engine-<version>-windows-x64.zip` и
+`dist/unidoc-engine-<version>-windows-x64.zip.sha256` (каталог `dist/` в
+`.gitignore`). Скрипт проверяет имена/полноту/хэши записей уже созданного
+архива, печатает число записей, размер и SHA-256 и завершается ошибкой, если
+архив больше 104 857 600 Б (100 MiB). `scripts/verify_package.py` независимо
+проверяет архив через Python `zipfile` (forward-slash имена, точный набор
+18 файлов, манифест и SHA-256 моделей, лицензии, ссылки, `.sha256`, лимит
+размера). Готовый архив самодостаточен: после распаковки в любой каталог
+`unidoc-engine.exe` работает без репозитория и без переменных окружения
+(модели и DLL лежат рядом).
 
 ## Использование
 
@@ -147,7 +202,8 @@ PdfToAll ищет бинарник через `UNIDOC_ENGINE_BIN` (или `unido
 Код проекта распространяется под MIT (см. [LICENSE](LICENSE)). Разрешённые
 лицензии зависимостей, обоснование `Unicode-3.0`/`CDLA-Permissive-2.0` и
 лицензии моделей OCR описаны в [docs/licenses.md](docs/licenses.md). В
-упаковку входят ONNX Runtime (MIT), PDFium (BSD-3-Clause) и веса/словари
-PP-OCR (Apache-2.0); полные тексты лицензий и уведомления собраны в
-`THIRD_PARTY_LICENSES.txt`. Zip-архив также содержит `docs/licenses.md` и
-`docs/benchmark.md`, поэтому ссылки из README внутри архива работают.
+упаковку входят ONNX Runtime (MIT), PDFium (BSD-3-Clause) и 8 файлов
+весов/словарей PP-OCR (Apache-2.0); полные тексты лицензий и уведомления
+собраны в `THIRD_PARTY_LICENSES.txt`. Zip-архив также содержит
+`docs/licenses.md`, поэтому ссылки из README внутри архива работают;
+`docs/benchmark.md` остаётся в репозитории и доступен по ссылке на GitHub.

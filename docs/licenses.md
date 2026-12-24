@@ -53,9 +53,15 @@ OpenRAIL и любые другие, не входящие в allowlist. `cargo 
   (Apache-2.0 для PP-OCR); их источник, лицензия и SHA-256 фиксируются в
   `models/manifest.json` и `models/README.md`.
 - В zip-пакет `scripts/package.ps1` входят `onnxruntime.dll` и
-  `onnxruntime_providers_shared.dll` (ONNX Runtime, MIT), `pdfium.dll`
-  (PDFium, BSD-3-Clause) и веса/словари PP-OCR (Apache-2.0). Текст лицензии
-  проекта кладётся в `LICENSE`; полные тексты сторонних лицензий и
-  уведомления — в `THIRD_PARTY_LICENSES.txt`; также в архив кладутся
-  `docs/licenses.md` и `docs/benchmark.md` (ссылки из README работают после
-  распаковки).
+  `onnxruntime_providers_shared.dll` (ONNX Runtime 1.31.0, MIT), `pdfium.dll`
+  (PDFium build 8066 из `pdfium-bundled` 0.2.0, BSD-3-Clause) и 8 файлов
+  весов/словарей PP-OCR (Apache-2.0, включая компактный fallback `rec_en`).
+  Текст лицензии проекта кладётся в `LICENSE`, полные тексты сторонних
+  лицензий и уведомления — в `THIRD_PARTY_LICENSES.txt`; также в архив кладутся
+  `README.md` и `docs/licenses.md` (ссылки из README внутри архива работают).
+  `docs/benchmark.md` в архив не входит: документ фиксирует размер и SHA-256
+  самого архива и остаётся в репозитории. `pdfium.dll` сверяется с закреплённым
+  SHA-256 `d42c452a4cf8ca19a87e9c659d4e05035be742c21696ac13431cf73ac1bbf14b`
+  (windows/x86_64, pdfium-8066); `onnxruntime` DLL берутся из официального
+  архива ONNX Runtime 1.31.0 (SHA-256 zip
+  `3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195`).

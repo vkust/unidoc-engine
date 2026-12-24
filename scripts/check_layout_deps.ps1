@@ -2,7 +2,7 @@
 # and ONNX Runtime so layout analysis can be reused without native engines.
 $ErrorActionPreference = "Stop"
 
-$tree = & cargo tree -p unidoc-layout --edges normal --prefix none
+$tree = & cargo tree --locked -p unidoc-layout --edges normal --prefix none
 if ($LASTEXITCODE -ne 0) {
     Write-Error "cargo tree failed for unidoc-layout (exit $LASTEXITCODE)"
     exit 1

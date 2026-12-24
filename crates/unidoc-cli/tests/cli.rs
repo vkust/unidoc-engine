@@ -58,7 +58,7 @@ fn version_prints_binary_name_and_version() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "unidoc-engine 0.1.0"
+        "unidoc-engine 0.2.0"
     );
 }
 

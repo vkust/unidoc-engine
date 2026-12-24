@@ -67,7 +67,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 --------------------------------------------------------------------------------
 PP-OCRv5 ONNX weights and character dictionaries
 Files: models/det.onnx, models/cls.onnx, models/rec_cyrillic.onnx,
-       models/rec_latin.onnx, models/cyrillic_dict.txt, models/latin_dict.txt
+       models/rec_latin.onnx, models/cyrillic_dict.txt, models/latin_dict.txt,
+       models/rec_en.onnx, models/en_dict.txt (8 files total; rec_en is the
+       optional compact fallback recognizer)
 License: Apache-2.0
 Source: PaddleOCR PP-OCRv5 mobile models converted by the RapidOCR project
         (RapidAI/RapidOCR) and published on ModelScope:
