@@ -1,11 +1,13 @@
-# Бенчмарки, гейты и упаковка UniDoc Engine (Phase 1)
+# Бенчмарки, гейты и упаковка UniDoc Engine
 
-Дата прогона: 2026-12-24 (обновлено после исправлений ревью Task 15). Машина:
-Windows 11, 20 логических CPU, 16 ГБ RAM,
-CPU-only (ONNX Runtime 1.31.0), Rust 1.100.1. Бинарник: release-сборка
-`unidoc-engine 0.1.0` из этого репозитория; OCR-модели — PP-OCRv5 из
-`models/manifest.json`. PdfToAll 0.1.31 вызывал движок через адаптер
-`engine=unidoc` (`unidoc-engine parse <файл> --json`).
+Дата первого прогона: 2026-12-24 (Phase 1). Обновлено 2026-12-24 после
+Phase 2 Task 3 (тайлинг детектора, компактный fallback-распознаватель
+`rec_en`, повторная проверка гейтов и упаковки). Машина: Windows 11,
+20 логических CPU, 16 ГБ RAM, CPU-only (ONNX Runtime 1.31.0), Rust 1.100.1.
+Бинарник: release-сборка `unidoc-engine 0.1.0` из этого репозитория;
+OCR-модели — PP-OCRv5 из `models/manifest.json` (+ опциональный fallback
+`rec_en`). PdfToAll 0.1.31 вызывал движок через адаптер `engine=unidoc`
+(`unidoc-engine parse <файл> --json`).
 
 ## Сводка проверок
 
@@ -13,14 +15,65 @@ CPU-only (ONNX Runtime 1.31.0), Rust 1.100.1. Бинарник: release-сбор
 | --- | --- | --- |
 | Форматирование | `cargo fmt --all -- --check` | OK |
 | Линтер | `cargo clippy --workspace --all-targets -- -D warnings` | OK, 0 предупреждений |
-| Тесты движка | `cargo test --workspace` (с `ORT_DYLIB_PATH` на `onnxruntime.dll`) | 185 passed, 0 failed |
+| Тесты движка | `cargo test --workspace` (с `ORT_DYLIB_PATH` на `onnxruntime.dll`) | 213 passed, 0 failed |
 | Лицензии/баны | `cargo deny check licenses bans advisories` | `advisories ok, bans ok, licenses ok` |
-| Синтетический корпус | `run_benchmark.py --engines native,unidoc` | 7/7 документов, см. ниже |
-| OCR-корпус UDHR | `run_public_benchmark.py --manifest benchmarks/ocr_corpus.json ... --check --min-f1 0.95 --min-order 0.95 --check-engines unidoc` | exit 0, avg OCR F1 0.9927 / order 0.9875 |
+| Синтетический корпус | `run_benchmark.py --engines native,unidoc` | 7/7, avg F1/order 0.994/0.994, recall 1.000 |
+| OCR-корпус UDHR | `run_public_benchmark.py --manifest benchmarks/ocr_corpus.json ... --check --min-f1 0.95 --min-order 0.95 --check-engines unidoc` | exit 0, avg OCR F1 0.9927 / order 0.9875 (46.51 с) |
+| Phase 2 OCR-гейты | `unidoc_phase2_gate.py --bin <exe>` | dirty PASS 0.9698/0.8847, camera PASS 0.9617/0.9147, handwriting PASS 0.5848/0.5363; tables 2/10 (FAIL, Task 5/6) |
 | Публичный корпус | `run_public_benchmark.py --engines native,unidoc --max-pages 4 --no-warmup` | 7/7 unidoc, 0 ошибок |
-| Гейты `unidoc_gate.py` | `unidoc_gate.py --bin <exe>` | exit 0 |
-| Упаковка | `scripts/package.ps1 -Version 0.1.0 -OrtLibPath <ort lib>` | zip 35 857 646 Б, 17 файлов |
-| Тесты PdfToAll | `pytest -q` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR` | 178 passed, 1 skipped (LibreOffice) |
+| Гейты `unidoc_gate.py` | `unidoc_gate.py --bin <exe>` | exit 0, 4/4 PASS (quarterly 1.0/1.0, ResNet 0.9931/0.9816, BERT 0.9840/0.9744, arctic 0.9984/0.9981, 76 стр./3 табл.) |
+| Упаковка | `scripts/package.ps1 -Version 0.1.0 -OrtLibPath <ort lib>` | zip **43 133 817 Б** (41.14 MiB), 19 файлов, лимит 100 MiB выполнен |
+| Тесты PdfToAll | `pytest -q` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR` | не перепроверялись в Task 3 (PdfToAll не изменялся; Phase 1 — 178 passed, 1 skipped) |
+
+## Обновление Phase 2 Task 3 (2026-12-24): тайлинг детектора и компактный fallback
+
+Изменения: в `unidoc-ocr` добавлены детекция по перекрывающейся сетке
+2×2 (overlap 60%, upscale плиток до 960 px) с дедупликацией IoU ≥ 0.45 /
+containment ≥ 0.70, отбрасыванием обрезанных на внутренней границе плитки
+боксов и лимитом 1200 боксов; тайлинг включается только если полный проход
+не нашёл боксов на странице с тёмными чернилами или нашёл меньше половины
+оценённых текстовых полос на плотной странице (≥ 8 полос). На публичном
+корпусе (чистые сканы 29/24 бокса при 34/28 полосах, dirty 53/7, camera
+53/2, рукопись 18–19/24–25, IRS W-9 105–140/63–68) условие не сработало —
+чистые страницы не платят за плитки. Добавлены опциональные `role` и
+`height` в манифесте и компактный fallback `rec_en` (`en_PP-OCRv5_rec_mobile`,
+7 872 351 Б + словарь 1 416 Б, Apache-2.0): для не-кириллических строк с
+уверенностью основного распознавания < 0.88 кроп нормализуется по
+освещённости (деление на фон + растяжка контраста), масштабируется до высоты
+68 px и распознаётся fallback-моделью; валидный результат заменяет основной.
+`scripts/fetch_models.py` скачивает и проверяет 8 файлов (идемпотентно).
+
+Гейты Phase 2 (`unidoc_phase2_gate.py`, release exe, 2026-12-24):
+
+| Гейт | До (Phase 1/2 baseline) | После Task 3 | Порог / статус |
+| --- | --- | --- | --- |
+| dirty avg OCR F1 / order | 0.9696 / 0.8849 | **0.9698 / 0.8847** | ≥ 0.85/0.85 PASS |
+| camera avg OCR F1 / order | 0.9617 / 0.9147 | **0.9617 / 0.9147** | ≥ 0.85/0.85 PASS |
+| handwriting F1 / order | 0.4685 / 0.4336 | **0.5848 / 0.5363** | ≥ 0.55/0.50 PASS |
+| tables unidoc / native, recall, FP | 2 / 10, 0.2000, [] | 2 / 10, 0.2000, [] | ≥ 0.80 FAIL (Task 5/6) |
+| clean OCR UDHR avg F1 / order | 0.9927 / 0.9875 | **0.9927 / 0.9875** | ≥ 0.95 (держать ≥ 0.99) PASS |
+
+Детали по документам после Task 3: dirty en 0.9911/0.8988, ru 0.9223/0.7290,
+fr 0.9728/0.9619, es 0.9932/0.9490; camera en 0.9929/0.9681, ru
+0.8737/0.7221, fr 0.9905/0.9823, es 0.9898/0.9864; handwriting 1571 символ,
+13.21 с (было 9.63 с); clean scan_udhr_en 1.000/1.000, ru 0.9805/0.9596, fr
+1.000/1.000, es 0.9904/0.9904 (46.51 с против 48.56 с до, без изменений
+символов 29 856). Синтетический корпус: 7/7, avg F1/order 0.994/0.994,
+table recall 1.000, cell accuracy 0.988, 7.50 с. `unidoc_gate.py`: 4/4 PASS
+(quarterly 1.0/1.0 3 стр./2 табл.; arXiv ResNet 0.9931/0.9816; arXiv BERT
+0.9840/0.9744; arctic 0.9984/0.9981, 76 стр./3 табл.).
+
+Кандидаты моделей (подробности, URL, лицензии, SHA-256 и отказы — в
+`models/README.md`): принят `en_PP-OCRv5_rec_mobile` как fallback (дал
++0.1163 F1 / +0.1027 order к рукописи, не затронув clean/dirty/camera);
+отклонены как замена основных моделей `PP-OCRv6_rec_small` (handwriting
+0.5052/0.4843, clean 0.9903/0.9851, dirty 0.9597/0.8736), `PP-OCRv6_rec_tiny`
+(0.3542/0.3090), `en_PP-OCRv4_rec_mobile` (0.1550/0.1096),
+`eslav_PP-OCRv5_rec_mobile` (clean_ru 0.9756/0.9546, dirty_ru 0.9190/0.7277,
+camera_ru 0.8800/0.7179 — смешанно, без выигрыша). Серверные/medium веса
+(84.6/76.6/16.6 МБ и др.) не загружались: не проходят бюджет 100 MiB и/или
+не содержат кириллицу. Итог: 8 файлов моделей общим размером **29 694 871 Б**
+(28.32 MiB), zip **43 133 817 Б** (41.14 MiB) — в пределах 104 857 600 Б.
 
 ## 1. Синтетический корпус (`benchmarks/corpus`, 7 PDF)
 
@@ -127,6 +180,8 @@ Exit code 0 (все 4 гейта PASS):
 Гейты на эти корпуса в Phase 1 не ставятся: компактные PP-OCRv5-модели
 предназначены для чистых сканов и на сильной деградации/рукописи пока
 уступают `marker`; числа зафиксированы как исходная точка для развития OCR.
+Актуальные значения Phase 2 Task 3 (dirty 0.9698/0.8847, camera
+0.9617/0.9147, handwriting 0.5848/0.5363) — в разделе обновления выше.
 Отчёты: `docs/unidoc_dirty_benchmark.md`, `docs/unidoc_camera_benchmark.md`,
 `docs/unidoc_handwriting_benchmark.md` (в PdfToAll).
 
@@ -141,9 +196,12 @@ powershell -File scripts\package.ps1 -Version 0.1.0 -OrtLibPath $env:ORT_LIB_PAT
 
 - Архив: `dist/unidoc-engine-0.1.0-windows-x64.zip` (не коммитится, `dist/` в
   `.gitignore`).
-- Размер: **35 857 646 Б** (34.20 MiB), лимит 104 857 600 Б выполнен.
-- SHA-256: `ec75329ed2bbcb60409db14cffb8be0381b1f2369ce1ab77b1b77915cf9323de`.
-- 17 записей: `unidoc-engine.exe` (12 200 448 Б), `onnxruntime.dll`
+- Размер: **43 133 817 Б** (41.14 MiB), лимит 104 857 600 Б выполнен (в
+  Phase 1 без fallback-модели было 35 857 646 Б). Значение и SHA-256 ниже
+  измерены при упаковке до добавления этого раздела в документацию; Task 11
+  пересчитает финальный архив после всех правок docs.
+- SHA-256: `da2a2e5bde65933aaf608273455be31ad663421cdfd90d47cb87f01ed995d3ed`.
+- 19 записей: `unidoc-engine.exe` (12 200 448 Б), `onnxruntime.dll`
   (17 253 176 Б), `onnxruntime_providers_shared.dll` (21 816 Б), `pdfium.dll`
   (7 380 992 Б), `LICENSE`, `THIRD_PARTY_LICENSES.txt` (MIT ONNX Runtime,
   BSD-3-Clause PDFium, Apache-2.0 PP-OCR weights + full license texts),
@@ -154,8 +212,10 @@ powershell -File scripts\package.ps1 -Version 0.1.0 -OrtLibPath $env:ORT_LIB_PAT
   - `models/rec_cyrillic.onnx` — 8 074 092 Б;
   - `models/rec_latin.onnx` — 7 904 513 Б;
   - `models/cyrillic_dict.txt` — 2 781 Б;
-  - `models/latin_dict.txt` — 1 634 Б.
-  Итого модели: 21 821 104 Б (20.81 MiB). Скрипт сверяет размер и SHA-256
+  - `models/latin_dict.txt` — 1 634 Б;
+  - `models/rec_en.onnx` — 7 872 351 Б (fallback, Phase 2 Task 3);
+  - `models/en_dict.txt` — 1 416 Б.
+  Итого модели: 29 694 871 Б (28.32 MiB). Скрипт сверяет размер и SHA-256
   каждого файла из manifest, проверяет наличие всех обязательных записей и
   падает при размере > 100 MiB.
 

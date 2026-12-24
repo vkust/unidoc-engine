@@ -303,6 +303,28 @@ pub(crate) fn preprocess_for_ocr(image: &RgbImage) -> PreparedScan<'_> {
     prepare_scan_full(image, identity)
 }
 
+/// Normalize illumination / paper shading on a single OCR line crop
+/// (shadowed handwriting photos, soft gradients) and stretch the ink/paper
+/// contrast. The crop is converted to grayscale; geometry is unchanged.
+pub(crate) fn normalize_crop_background(image: &RgbImage) -> RgbImage {
+    let (w, h) = image.dimensions();
+    if w < 8 || h < 8 {
+        return image.clone();
+    }
+    let gray = luma_image(image);
+    // Coarse blocks (~1/6 of the short side) so a block contains paper
+    // pixels even on a single text line, matching the crop experiments.
+    let cell = ((w.min(h) as f64 / 6.0).round() as u32).clamp(8, 64);
+    let grid = background_grid_with_cell(&gray, cell);
+    let normalized = normalize_background(&gray, &grid);
+    let stretched = GrayImage::from_fn(w, h, |x, y| {
+        let value = f64::from(normalized.get_pixel(x, y)[0]);
+        let out = ((value - 60.0) * (255.0 / 170.0)).clamp(0.0, 255.0).round() as u8;
+        Luma([out])
+    });
+    rgb_from_gray(&stretched)
+}
+
 /// Preprocess an RGB scan for OCR and return the processed image together
 /// with the inverse geometry map to the original pixels.
 ///
@@ -947,6 +969,41 @@ mod tests {
             );
             assert!(!prepared.to_original.is_identity(), "{name}");
         }
+    }
+
+    #[test]
+    fn normalize_crop_background_flattens_shadow_and_keeps_ink_dark() {
+        // Light paper with a strong left-to-right shadow gradient and two dark
+        // ink bars, like a shadowed handwriting line crop.
+        let (w, h) = (240u32, 60u32);
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let bg = (140.0 + 110.0 * x as f32 / (w - 1) as f32) as u8;
+                let ink = (22..28).contains(&y) || (34..40).contains(&y);
+                let value = if ink && (20..220).contains(&x) {
+                    30
+                } else {
+                    bg
+                };
+                img.put_pixel(x, y, Rgb([value, value, value]));
+            }
+        }
+        let out = normalize_crop_background(&img);
+        assert_eq!(out.dimensions(), (w, h));
+        // Paper on both the dark and bright side is normalized to near white.
+        for (x, y) in [(10u32, 8u32), (120, 8), (230, 8), (10, 52), (230, 52)] {
+            let px = out.get_pixel(x, y)[0];
+            assert!(px >= 220, "paper ({x},{y}) is {px}");
+        }
+        // Ink stays dark on both sides (ink on the shadowed and lit side).
+        for (x, y) in [(60u32, 24u32), (180, 24), (60, 36), (180, 36)] {
+            let px = out.get_pixel(x, y)[0];
+            assert!(px <= 120, "ink ({x},{y}) is {px}");
+        }
+        // Degenerate tiny crops are returned unchanged.
+        let tiny = RgbImage::from_pixel(4, 4, Rgb([200, 10, 10]));
+        assert_eq!(normalize_crop_background(&tiny), tiny);
     }
 
     #[test]

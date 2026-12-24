@@ -15,10 +15,23 @@ use ort::value::ValueType;
 use crate::ocr::run_f32;
 use crate::OcrError;
 
-/// Recognizer input height.
+/// Recognizer input height for the primary PP-OCR mobile models.
 pub(crate) const REC_HEIGHT: u32 = 48;
-/// Maximum recognizer input width.
+/// Maximum recognizer input width at [`REC_HEIGHT`] (scaled with height).
 pub(crate) const REC_MAX_WIDTH: u32 = 960;
+/// Allowed recognizer input height range (manifest `height` values).
+pub(crate) const REC_MIN_HEIGHT: u32 = 16;
+pub(crate) const REC_MAX_INPUT_HEIGHT: u32 = 256;
+
+/// Recognizer input width for a crop resized to `height` (aspect preserved,
+/// capped proportionally to the height so memory stays bounded).
+pub(crate) fn rec_input_width(crop_w: u32, crop_h: u32, height: u32) -> u32 {
+    if crop_w == 0 || crop_h == 0 || height == 0 {
+        return 1;
+    }
+    let max_width = REC_MAX_WIDTH * height / REC_HEIGHT;
+    ((height as f64 * f64::from(crop_w) / f64::from(crop_h)).ceil() as u32).clamp(1, max_width)
+}
 
 /// A loaded recognizer together with its character dictionary.
 #[derive(Debug)]
@@ -34,12 +47,30 @@ pub(crate) struct Recognizer {
     /// Whether the dictionary's letters are mostly Cyrillic (as opposed to
     /// Latin). Used to pick the recognizer whose script matches the text.
     primary_cyrillic: bool,
+    /// Input height the crop is resized to (48 for the primary PP-OCR models,
+    /// optionally larger for compact fallback recognizers).
+    input_height: u32,
 }
 
 impl Recognizer {
     /// Create a recognizer from a session and the raw dictionary lines
     /// (first line is a space, one character per line).
     pub fn new(name: String, session: Session, dict_lines: Vec<String>) -> Result<Self, OcrError> {
+        Self::with_height(name, session, dict_lines, REC_HEIGHT)
+    }
+
+    /// Create a recognizer resizing crops to `input_height` pixels.
+    pub fn with_height(
+        name: String,
+        session: Session,
+        dict_lines: Vec<String>,
+        input_height: u32,
+    ) -> Result<Self, OcrError> {
+        if !(REC_MIN_HEIGHT..=REC_MAX_INPUT_HEIGHT).contains(&input_height) {
+            return Err(OcrError::Model(format!(
+                "recognizer {name}: input height {input_height} out of range {REC_MIN_HEIGHT}..={REC_MAX_INPUT_HEIGHT}"
+            )));
+        }
         if session.inputs().len() != 1 || session.outputs().is_empty() {
             return Err(OcrError::Model(format!(
                 "recognizer {name}: model must have exactly one input and at least one output"
@@ -47,7 +78,15 @@ impl Recognizer {
         }
         match session.inputs()[0].dtype() {
             ValueType::Tensor { shape, .. }
-                if shape.len() == 4 && (shape[1] == 3 || shape[1] < 0) => {}
+                if shape.len() == 4 && (shape[1] == 3 || shape[1] < 0) =>
+            {
+                if shape[2] > 0 && shape[2] as u32 != input_height {
+                    return Err(OcrError::Model(format!(
+                        "recognizer {name}: model expects input height {}, manifest/config asks for {input_height}",
+                        shape[2]
+                    )));
+                }
+            }
             other => {
                 return Err(OcrError::Model(format!(
                     "recognizer {name}: expected NCHW image input, got {other:?}"
@@ -84,6 +123,7 @@ impl Recognizer {
             dict,
             classes,
             primary_cyrillic: cyrillic_letters > latin_letters,
+            input_height,
         })
     }
 
@@ -100,12 +140,12 @@ impl Recognizer {
         if w == 0 || h == 0 {
             return Ok((String::new(), 0.0));
         }
-        let target_w =
-            ((REC_HEIGHT as f32 * w as f32 / h as f32).ceil() as u32).clamp(1, REC_MAX_WIDTH);
-        let resized = imageops::resize(crop, target_w, REC_HEIGHT, FilterType::Triangle);
-        let plane = target_w as usize * REC_HEIGHT as usize;
+        let height = self.input_height;
+        let target_w = rec_input_width(w, h, height);
+        let resized = imageops::resize(crop, target_w, height, FilterType::Triangle);
+        let plane = target_w as usize * height as usize;
         let mut input = vec![0.0f32; 3 * plane];
-        for y in 0..REC_HEIGHT {
+        for y in 0..height {
             for x in 0..target_w {
                 let px = resized.get_pixel(x, y);
                 let idx = y as usize * target_w as usize + x as usize;
@@ -116,7 +156,7 @@ impl Recognizer {
         }
         let (shape, data) = run_f32(
             &self.session,
-            [1, 3, REC_HEIGHT as usize, target_w as usize],
+            [1, 3, height as usize, target_w as usize],
             input,
         )?;
         let (steps, classes) = match shape.as_slice() {
@@ -308,6 +348,19 @@ mod tests {
         let (text, conf) = ctc_decode(&logits, &d);
         assert_eq!(text, "aa ");
         assert!((conf - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rec_input_width_preserves_aspect_and_scales_cap_with_height() {
+        assert_eq!(rec_input_width(0, 10, 48), 1);
+        assert_eq!(rec_input_width(10, 0, 48), 1);
+        assert_eq!(rec_input_width(10, 10, 0), 1);
+        // 13:1 handwriting line: 48 px -> 624 px, 68 px -> 884 px.
+        assert_eq!(rec_input_width(1300, 100, 48), 624);
+        assert_eq!(rec_input_width(1300, 100, 68), 884);
+        // Very long lines stay capped proportionally to the height.
+        assert_eq!(rec_input_width(6000, 100, 48), REC_MAX_WIDTH);
+        assert_eq!(rec_input_width(6000, 100, 68), REC_MAX_WIDTH * 68 / 48);
     }
 
     #[test]

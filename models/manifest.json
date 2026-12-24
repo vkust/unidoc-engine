@@ -56,6 +56,27 @@
       "bytes": 1634,
       "license": "Apache-2.0",
       "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile/ppocrv5_latin_dict.txt"
+    },
+    {
+      "name": "rec_en",
+      "kind": "rec",
+      "file": "rec_en.onnx",
+      "sha256": "c3461add59bb4323ecba96a492ab75e06dda42467c9e3d0c18db5d1d21924be8",
+      "bytes": 7872351,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx",
+      "dict": "en_dict.txt",
+      "role": "fallback",
+      "height": 68
+    },
+    {
+      "name": "dict_en",
+      "kind": "dict",
+      "file": "en_dict.txt",
+      "sha256": "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6",
+      "bytes": 1416,
+      "license": "Apache-2.0",
+      "source": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile/ppocrv5_en_dict.txt"
     }
   ]
 }

@@ -43,15 +43,76 @@ fn manifest_has_permissive_models_and_hashes() {
     );
     assert!(manifest.models.iter().filter(|m| m.kind == "rec").count() >= 1);
     assert!(manifest.models.iter().any(|m| m.kind == "dict"));
+    let mut names = std::collections::HashSet::new();
+    let mut files = std::collections::HashSet::new();
+    let mut total_bytes = 0u64;
     for m in &manifest.models {
+        assert!(names.insert(m.name.as_str()), "duplicate name {}", m.name);
+        assert!(files.insert(m.file.as_str()), "duplicate file {}", m.file);
         assert_eq!(m.sha256.len(), 64, "{}", m.name);
         assert!(m.bytes > 0, "{}", m.name);
+        total_bytes += m.bytes;
         assert!(
             matches!(m.license.as_str(), "Apache-2.0" | "MIT" | "BSD-3-Clause"),
-            "{}",
+            "{}: {}",
+            m.name,
             m.license
         );
         assert!(m.source.starts_with("https://"), "{}", m.name);
+        if let Some(role) = m.role.as_deref() {
+            assert!(
+                matches!(role, "primary" | "fallback"),
+                "{}: bad role {role}",
+                m.name
+            );
+            // Only compact recognizers are optional fallback models.
+            assert_eq!(m.kind, "rec", "{}: role only valid for rec", m.name);
+            assert_eq!(role, "fallback", "{}: unexpected role", m.name);
+        }
+        if let Some(height) = m.height {
+            assert!(
+                (16..=256).contains(&height),
+                "{}: bad height {height}",
+                m.name
+            );
+            assert_eq!(m.kind, "rec", "{}: height only valid for rec", m.name);
+        }
+    }
+    // The compact English fallback recognizer (PP-OCRv5 en mobile, 7.9 MB) is
+    // optional in code (manifest parsed with Option fields) but shipped in the
+    // default manifest for low-confidence Latin/handwriting lines.
+    let fallback: Vec<_> = manifest
+        .models
+        .iter()
+        .filter(|m| m.role.as_deref() == Some("fallback"))
+        .collect();
+    assert!(!fallback.is_empty(), "no fallback recognizer in manifest");
+    for m in &fallback {
+        assert_eq!(m.kind, "rec");
+        assert!(m.height.is_some(), "{}: fallback sets input height", m.name);
+        assert!(m.dict.is_some(), "{}: fallback has a dictionary", m.name);
+        assert!(
+            m.bytes <= 16 * 1024 * 1024,
+            "{}: fallback too large",
+            m.name
+        );
+    }
+    // All model weights and dictionaries must fit comfortably inside the
+    // 100 MiB package budget alongside the binary and runtime DLLs.
+    assert!(
+        total_bytes <= 40 * 1024 * 1024,
+        "model files total {total_bytes} bytes exceed 40 MiB budget"
+    );
+    // Every recognizer's dictionary is listed as a kind=dict entry.
+    let dicts: std::collections::HashSet<&str> = manifest
+        .models
+        .iter()
+        .filter(|m| m.kind == "dict")
+        .map(|m| m.file.as_str())
+        .collect();
+    for m in manifest.models.iter().filter(|m| m.kind == "rec") {
+        let dict = m.dict.as_deref().expect("rec dict");
+        assert!(dicts.contains(dict), "{}: missing dict {dict}", m.name);
     }
 }
 

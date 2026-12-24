@@ -14,10 +14,10 @@ use ort::value::Tensor;
 use unidoc_model::BBox;
 
 use crate::classify::Classifier;
-use crate::detect::{DetBox, Detector};
+use crate::detect::{should_retry_tiled, DetBox, Detector};
 use crate::models::{load_and_verify, read_dict_lines};
-use crate::preprocess::{preprocess_for_ocr, ImageTransform};
-use crate::recognize::{is_cyrillic_char, Recognizer};
+use crate::preprocess::{normalize_crop_background, preprocess_for_ocr, ImageTransform};
+use crate::recognize::{is_cyrillic_char, Recognizer, REC_HEIGHT};
 use crate::OcrError;
 
 /// Long side of the thumbnail used to estimate page orientation.
@@ -30,6 +30,9 @@ const ROTATIONS: [u32; 4] = [0, 90, 180, 270];
 const LINE_FLIP_RETRY_CONFIDENCE: f32 = 0.5;
 /// Margin by which the 180°-rotated result must beat the upright one.
 const LINE_FLIP_MARGIN: f32 = 0.1;
+/// Primary recognition confidence below which compact fallback recognizers
+/// are tried on non-Cyrillic lines (handwriting / unusual scripts).
+const FALLBACK_CONFIDENCE: f32 = 0.88;
 
 /// One recognized text line, in pixel coordinates of the input image
 /// (top-left origin).
@@ -72,6 +75,8 @@ pub struct OcrEngine {
     det: Detector,
     cls: Classifier,
     recognizers: Vec<Recognizer>,
+    /// Optional compact recognizers tried only on low-confidence lines.
+    fallbacks: Vec<Recognizer>,
 }
 
 /// Locate the ONNX Runtime shared library: `ORT_DYLIB_PATH`, or the
@@ -156,12 +161,19 @@ impl OcrEngine {
         let mut dets = Vec::new();
         let mut clss = Vec::new();
         let mut recs = Vec::new();
+        let mut fallback_recs = Vec::new();
         let mut dict_paths: Vec<(String, PathBuf)> = Vec::new();
         for (spec, path) in manifest.models.iter().zip(paths.iter()) {
             match spec.kind.as_str() {
                 "det" => dets.push((spec, path)),
                 "cls" => clss.push((spec, path)),
-                "rec" => recs.push((spec, path)),
+                "rec" => {
+                    if spec.role.as_deref() == Some("fallback") {
+                        fallback_recs.push((spec, path));
+                    } else {
+                        recs.push((spec, path));
+                    }
+                }
                 "dict" => dict_paths.push((spec.file.clone(), path.clone())),
                 other => {
                     return Err(OcrError::Model(format!(
@@ -193,8 +205,9 @@ impl OcrEngine {
         let det = Detector::new(build_session(env, dets[0].1)?)?;
         let cls = Classifier::new(build_session(env, clss[0].1)?)?;
 
-        let mut recognizers = Vec::with_capacity(recs.len());
-        for (spec, path) in recs {
+        let build_recognizer = |spec: &crate::ModelSpec,
+                                path: &Path|
+         -> Result<Recognizer, OcrError> {
             let dict_file = spec.dict.as_deref().ok_or_else(|| {
                 OcrError::Model(format!("recognizer {} has no dict entry", spec.name))
             })?;
@@ -210,13 +223,27 @@ impl OcrEngine {
                 })?;
             let dict_lines = read_dict_lines(dict_path)?;
             let session = build_session(env, path)?;
-            recognizers.push(Recognizer::new(spec.name.clone(), session, dict_lines)?);
+            let height = spec.height.unwrap_or(REC_HEIGHT);
+            if height == REC_HEIGHT {
+                Recognizer::new(spec.name.clone(), session, dict_lines)
+            } else {
+                Recognizer::with_height(spec.name.clone(), session, dict_lines, height)
+            }
+        };
+        let mut recognizers = Vec::with_capacity(recs.len());
+        for (spec, path) in recs {
+            recognizers.push(build_recognizer(spec, path)?);
+        }
+        let mut fallbacks = Vec::with_capacity(fallback_recs.len());
+        for (spec, path) in fallback_recs {
+            fallbacks.push(build_recognizer(spec, path)?);
         }
 
         Ok(OcrEngine {
             det,
             cls,
             recognizers,
+            fallbacks,
         })
     }
 
@@ -299,7 +326,7 @@ impl OcrEngine {
         // the page itself is upside down relative to `base_rot`.
         let mut rot = base_rot;
         let mut upright = rotate_image(image, rot);
-        let mut boxes = self.det.detect(&upright)?;
+        let mut boxes = self.detect_upright(&upright)?;
         if boxes.is_empty() {
             return Ok(Vec::new());
         }
@@ -325,7 +352,7 @@ impl OcrEngine {
         if checked > 0 && flipped * 2 > checked {
             rot = (base_rot + 180) % 360;
             upright = rotate_image(image, rot);
-            boxes = self.det.detect(&upright)?;
+            boxes = self.detect_upright(&upright)?;
             if boxes.is_empty() {
                 return Ok(Vec::new());
             }
@@ -353,6 +380,7 @@ impl OcrEngine {
             // dropped; a low-confidence upright result is retried on the
             // 180°-rotated crop instead.
             let mut best = self.recognize_candidates(&crop)?;
+            let mut flipped_crop: Option<RgbImage> = None;
             if best
                 .as_ref()
                 .is_none_or(|(_, conf)| *conf < LINE_FLIP_RETRY_CONFIDENCE)
@@ -364,8 +392,21 @@ impl OcrEngine {
                         .is_none_or(|(_, conf)| alt.1 > *conf + LINE_FLIP_MARGIN)
                     {
                         best = Some(alt);
+                        flipped_crop = Some(flipped);
                     }
                 }
+            }
+            // Step 4b: low-confidence non-Cyrillic lines get a second opinion
+            // from the compact fallback recognizer(s).
+            if !self.fallbacks.is_empty()
+                && best
+                    .as_ref()
+                    .is_none_or(|(text, conf)| *conf < FALLBACK_CONFIDENCE && !has_cyrillic(text))
+            {
+                let source = flipped_crop.as_ref().unwrap_or(&crop);
+                let normalized = normalize_crop_background(source);
+                let fallback = self.recognize_fallback(&normalized)?;
+                best = select_with_fallback(best, fallback, FALLBACK_CONFIDENCE);
             }
             let Some((text, confidence)) = best else {
                 continue;
@@ -406,6 +447,16 @@ impl OcrEngine {
         Ok(lines)
     }
 
+    /// Detect text boxes on an upright processed page, retrying with the
+    /// overlapping tile grid when the full pass missed text on a dense page.
+    fn detect_upright(&self, upright: &RgbImage) -> Result<Vec<DetBox>, OcrError> {
+        let full = self.det.detect(upright)?;
+        if should_retry_tiled(upright, full.len()) {
+            return self.det.detect_tiled(upright, &full);
+        }
+        Ok(full)
+    }
+
     /// Run every recognizer on one crop and select the most plausible result.
     fn recognize_candidates(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
         let mut candidates: Vec<(bool, String, f32)> = Vec::with_capacity(self.recognizers.len());
@@ -414,6 +465,47 @@ impl OcrEngine {
             candidates.push((rec.is_cyrillic_primary(), text, confidence.clamp(0.0, 1.0)));
         }
         Ok(select_candidate(&candidates))
+    }
+
+    /// Run the compact fallback recognizer(s) on a crop and return the most
+    /// plausible valid candidate. Empty when no fallback model is configured.
+    fn recognize_fallback(&self, crop: &RgbImage) -> Result<Option<(String, f32)>, OcrError> {
+        if self.fallbacks.is_empty() {
+            return Ok(None);
+        }
+        let mut candidates: Vec<(bool, String, f32)> = Vec::with_capacity(self.fallbacks.len());
+        for rec in &self.fallbacks {
+            let (text, confidence) = rec.recognize(crop)?;
+            candidates.push((rec.is_cyrillic_primary(), text, confidence.clamp(0.0, 1.0)));
+        }
+        Ok(select_candidate(&candidates))
+    }
+}
+
+/// Decide whether a low-confidence primary recognition should be replaced by
+/// the fallback recognizer's output.
+///
+/// The fallback only applies when the primary confidence is below
+/// `threshold`, the primary text is not Cyrillic (the compact fallback model
+/// reads Latin script only), and the fallback produced a valid alphanumeric
+/// result. Otherwise the primary result is kept unchanged.
+fn select_with_fallback(
+    primary: Option<(String, f32)>,
+    fallback: Option<(String, f32)>,
+    threshold: f32,
+) -> Option<(String, f32)> {
+    let Some(fallback) = fallback.filter(|(text, _)| is_valid_candidate(text)) else {
+        return primary;
+    };
+    match primary {
+        None => Some(fallback),
+        Some(primary) => {
+            if primary.1 < threshold && !has_cyrillic(&primary.0) {
+                Some(fallback)
+            } else {
+                Some(primary)
+            }
+        }
     }
 }
 
@@ -582,6 +674,72 @@ mod tests {
             (false, "...".to_string(), 0.95),
         ];
         assert!(select_candidate(&garbage).is_none());
+    }
+
+    #[test]
+    fn select_with_fallback_prefers_fallback_only_for_low_confidence_latin() {
+        let prim = |t: &str, c: f32| Some((t.to_string(), c));
+        let fb = Some(("Four score and seven".to_string(), 0.80));
+        // Low-confidence Latin primary is replaced by the fallback result.
+        let picked = select_with_fallback(prim("Fouer score", 0.70), fb.clone(), 0.88).unwrap();
+        assert_eq!(picked.0, "Four score and seven");
+        // High-confidence primary wins.
+        let picked = select_with_fallback(prim("Four score", 0.97), fb.clone(), 0.88).unwrap();
+        assert_eq!(picked.0, "Four score");
+        // Cyrillic text is never replaced by a Latin fallback model.
+        let picked = select_with_fallback(prim("права человека", 0.60), fb.clone(), 0.88).unwrap();
+        assert_eq!(picked.0, "права человека");
+        // Empty/None primary accepts the fallback.
+        assert_eq!(
+            select_with_fallback(None, fb.clone(), 0.88).unwrap().0,
+            "Four score and seven"
+        );
+        // Invalid fallback text (empty/punctuation) keeps the primary result.
+        let bad = Some(("...".to_string(), 0.99));
+        let picked = select_with_fallback(prim("Fouer score", 0.70), bad, 0.88).unwrap();
+        assert_eq!(picked.0, "Fouer score");
+        assert!(select_with_fallback(None, None, 0.88).is_none());
+    }
+
+    #[test]
+    fn tiled_detection_merges_full_boxes_without_duplicates() {
+        let Some(dir) = std::env::var_os("UNIDOC_MODELS_DIR").map(PathBuf::from) else {
+            eprintln!("skip: UNIDOC_MODELS_DIR with models not set");
+            return;
+        };
+        if !dir.join("manifest.json").exists() {
+            eprintln!("skip: UNIDOC_MODELS_DIR with models not set");
+            return;
+        }
+        let engine = OcrEngine::load(&dir).unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/images/ocr_upright.png");
+        let image = image::open(&path).unwrap().to_rgb8();
+        let full = engine.det.detect(&image).unwrap();
+        assert!(!full.is_empty(), "fixture should contain text lines");
+        let merged = engine.det.detect_tiled(&image, &full).unwrap();
+        assert!(merged.len() >= full.len());
+        assert!(merged.len() <= crate::detect::DET_MAX_BOXES);
+        let (w, h) = image.dimensions();
+        for b in &merged {
+            assert!(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite());
+            assert!(b.y1 > b.y0 && b.x1 > b.x0);
+            assert!(
+                b.x0 >= -0.5 && b.y0 >= -0.5 && b.x1 <= w as f32 + 0.5 && b.y1 <= h as f32 + 0.5
+            );
+        }
+        // The merged list must not contain near-identical duplicates from the
+        // full pass and the overlapping tiles.
+        for (i, a) in merged.iter().enumerate() {
+            for b in &merged[i + 1..] {
+                let inter_w = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
+                let inter_h = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
+                let inter = inter_w * inter_h;
+                let union = a.width() * a.height() + b.width() * b.height() - inter;
+                let iou = if union > 0.0 { inter / union } else { 0.0 };
+                assert!(iou < 0.9, "duplicate boxes after merge: {a:?} vs {b:?}");
+            }
+        }
     }
 
     #[test]

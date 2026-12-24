@@ -44,6 +44,14 @@ pub struct ModelSpec {
     /// For `rec` entries: file name of the matching `dict` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dict: Option<String>,
+    /// Optional role of a `rec` entry: `"fallback"` marks a compact optional
+    /// recognizer tried only on low-confidence Latin crops (absent/`"primary"`
+    /// means a primary recognizer run on every line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Optional recognizer input height in pixels (default 48).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 fn missing_help(checked: &[PathBuf]) -> String {
@@ -139,8 +147,42 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// Verify manifest metadata fields (roles and recognizer input heights).
+pub(crate) fn validate_spec(spec: &ModelSpec) -> Result<(), OcrError> {
+    if let Some(role) = spec.role.as_deref() {
+        if !matches!(role, "primary" | "fallback") {
+            return Err(OcrError::Model(format!(
+                "{}: unknown model role {role:?} in manifest",
+                spec.name
+            )));
+        }
+        if spec.kind != "rec" {
+            return Err(OcrError::Model(format!(
+                "{}: role {role:?} is only valid for rec models",
+                spec.name
+            )));
+        }
+    }
+    if let Some(height) = spec.height {
+        if spec.kind != "rec" {
+            return Err(OcrError::Model(format!(
+                "{}: height is only valid for rec models",
+                spec.name
+            )));
+        }
+        if !(16..=256).contains(&height) {
+            return Err(OcrError::Model(format!(
+                "{}: recognizer height {height} out of range 16..=256",
+                spec.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verify one manifest entry on disk (existence, byte size, SHA-256).
 pub(crate) fn verify_model_file(models_dir: &Path, spec: &ModelSpec) -> Result<PathBuf, OcrError> {
+    validate_spec(spec)?;
     validate_file_name(spec, &spec.file)?;
     let path = models_dir.join(&spec.file);
     if !path.is_file() {
@@ -218,4 +260,54 @@ pub(crate) fn read_dict_lines(path: &Path) -> Result<Vec<String>, OcrError> {
         )));
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, kind: &str) -> ModelSpec {
+        ModelSpec {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            file: format!("{name}.onnx"),
+            sha256: "0".repeat(64),
+            bytes: 1,
+            license: "Apache-2.0".to_string(),
+            source: "https://example.invalid/model.onnx".to_string(),
+            dict: None,
+            role: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn validate_spec_accepts_fallback_recognizers_and_rejects_bad_roles_heights() {
+        let mut ok = spec("rec_en", "rec");
+        ok.role = Some("fallback".to_string());
+        ok.height = Some(68);
+        assert!(validate_spec(&ok).is_ok());
+
+        let mut bad_role = spec("rec_x", "rec");
+        bad_role.role = Some("optional".to_string());
+        let err = validate_spec(&bad_role).unwrap_err();
+        assert!(err.to_string().contains("unknown model role"), "{err}");
+
+        let mut role_on_det = spec("det", "det");
+        role_on_det.role = Some("fallback".to_string());
+        assert!(validate_spec(&role_on_det).is_err());
+
+        let mut low_height = spec("rec_y", "rec");
+        low_height.height = Some(8);
+        let err = validate_spec(&low_height).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
+
+        let mut high_height = spec("rec_z", "rec");
+        high_height.height = Some(512);
+        assert!(validate_spec(&high_height).is_err());
+
+        let mut height_on_dict = spec("dict", "dict");
+        height_on_dict.height = Some(64);
+        assert!(validate_spec(&height_on_dict).is_err());
+    }
 }
