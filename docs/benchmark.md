@@ -2,8 +2,9 @@
 
 Финальный отчёт Phase 2: 2026-12-24, версия `0.2.0`. Машина: Windows 11,
 20 логических CPU, 16 ГБ RAM, CPU-only (ONNX Runtime 1.31.0), Rust 1.100.1.
-Бинарник: release-сборка `unidoc-engine 0.2.0` (GNU-тулчейн локально;
-CI собирает MSVC). OCR-модели — 8 файлов из `models/manifest.json` (29 694 871 Б,
+Бинарник замеров: release-сборка `unidoc-engine 0.2.0` (локальный GNU-тулчейн;
+опубликованный CI-ассет — MSVC-сборка, 43 442 649 Б, SHA-256 `b80dbd97…`).
+OCR-модели — 8 файлов из `models/manifest.json` (29 694 871 Б,
 включая компактный fallback `rec_en.onnx` + `en_dict.txt`). PdfToAll 0.1.31
 вызывал движок через адаптер `engine=unidoc` (`unidoc-engine parse <файл> --json`).
 Все гейты Phase 1 и Phase 2 зелёные; пороги не ослаблялись.
@@ -22,8 +23,8 @@ CI собирает MSVC). OCR-модели — 8 файлов из `models/mani
 | Phase 2 OCR/табличные гейты | `benchmarks/unidoc_phase2_gate.py --bin <exe> --json ... --markdown ...` | exit 0, **все PASS**: dirty 0.9698/0.8847, camera 0.9617/0.9147, handwriting 0.5848/0.5363, tables 8/10 recall 0.8000 FP 0 |
 | Публичный корпус | `run_public_benchmark.py --engines native,unidoc --max-pages 4 --no-warmup` | unidoc 7/7 без ошибок, 18.119 с, 89 717 символов, 8 таблиц; auto 7/7 |
 | Гейты Phase 1 | `benchmarks/unidoc_gate.py --bin <exe>` | exit 0, **4/4 PASS** (quarterly 1.0/1.0 3 стр./2 табл.; ResNet 0.9931/0.9816; BERT 0.9840/0.9744; arctic 0.9984/0.9981, 76 стр./3 табл.) |
-| Упаковка | `scripts/package.ps1 -Version 0.2.0 -OrtLibPath <ort lib>` + `scripts/verify_package.py` | zip **43 213 751 Б** (41.21 MiB), **18 записей**, SHA-256 `8f06c8db…`, лимит 100 MiB выполнен |
-| Тесты PdfToAll | `pytest -q -o addopts=""` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR`/`ORT_DYLIB_PATH` | **221 passed, 1 skipped**; без бинарника 2 адаптерных теста пропускаются (219 passed, 3 skipped) |
+| Упаковка | `scripts/package.ps1 -Version 0.2.0 -OrtLibPath <ort lib>` + `scripts/verify_package.py` | опубликованный CI-ассет v0.2.0: **43 442 649 Б** (41.43 MiB), **18 записей**, SHA-256 `b80dbd97…`; локальная GNU-сборка: 43 213 751 Б, `8f06c8db…`; лимит 100 MiB выполнен |
+| Тесты PdfToAll | `pytest -q -o addopts=""` с `UNIDOC_ENGINE_BIN`/`UNIDOC_MODELS_DIR`/`ORT_DYLIB_PATH` | **240 passed, 1 skipped**; без бинарника 2 адаптерных теста пропускаются (238 passed, 3 skipped) |
 | Качество PdfToAll | `ruff check src tests packaging benchmarks`; `node --check desktop/web/*.js` | чисто (exit 0) |
 
 ## 1. Гейты Phase 2 (release exe, 2026-12-24)
@@ -198,19 +199,22 @@ powershell -File scripts\package.ps1 -Version 0.2.0 -OrtLibPath $env:ORT_LIB_PAT
 python scripts\verify_package.py dist\unidoc-engine-0.2.0-windows-x64.zip --version 0.2.0
 ```
 
-- Архив: `dist/unidoc-engine-0.2.0-windows-x64.zip` (не коммитится, `dist/` в
+- **Опубликованный CI-ассет `v0.2.0` (MSVC, релиз 2026-12-24):**
+  `unidoc-engine-0.2.0-windows-x64.zip` — **43 442 649 Б (41.43 MiB)**, **18
+  записей**; SHA-256
+  `b80dbd97281c1a5741b2115f26737400066068093d3883566e8008a1ea3c2e50`
+  (`.zip.sha256`: `b80dbd97…  unidoc-engine-0.2.0-windows-x64.zip`). SHA
+  закреплён в PdfToAll (`UNIDOC_PACK_SHA256`), установка пакета из UI/API на
+  Windows x64 работает по умолчанию без env.
+- **Локальная GNU-сборка `0.2.0` (не релизный ассет, для сравнения):**
+  `dist/unidoc-engine-0.2.0-windows-x64.zip` (не коммитится, `dist/` в
   `.gitignore`; повторная сборка с теми же входами даёт тот же SHA-256 —
-  фиксированный timestamp записей).
-- Размер: **43 213 751 Б (41.21 MiB)**, лимит 104 857 600 Б (100 MiB)
+  фиксированный timestamp записей) — **43 213 751 Б (41.21 MiB)**, SHA-256
+  `8f06c8dbd60df63a085df789b914a6930f8f6fc40927bf118932394ef848798a`.
+  CI (`release.yml`) собирает MSVC-бинарник с другим SHA-256, поэтому для пина
+  использован только SHA из опубликованного `.zip.sha256` релиза `v0.2.0`.
+- Размер: 43 442 649 Б (CI) / 43 213 751 Б (GNU), лимит 104 857 600 Б (100 MiB)
   выполнен с запасом. 18 записей, только forward-slash имена.
-- SHA-256: `8f06c8dbd60df63a085df789b914a6930f8f6fc40927bf118932394ef848798a`
-  (`.zip.sha256` содержит `8f06c8db…  unidoc-engine-0.2.0-windows-x64.zip`).
-- **Локальная GNU-сборка ≠ релизный CI-ассет.** Значения выше — локальный
-  GNU-бинарь; CI (`release.yml`) собирает MSVC-бинарник, у которого другой
-  SHA-256. Для пина в PdfToAll (`UNIDOC_PACK_SHA256`) нужен SHA из
-  опубликованного `.zip.sha256` релиза `v0.2.0`; на 2026-12-24 тег/релиз
-  `v0.2.0` ещё не опубликованы, `release.yml` впервые отработает на этом теге,
-  а установка пакета в PdfToAll по умолчанию отказывает до установки SHA.
 - 18 записей архива (размер в байтах):
 
   - `unidoc-engine.exe` — 12 478 464;
@@ -300,6 +304,8 @@ python scripts\verify_package.py dist\unidoc-engine-0.2.0-windows-x64.zip --vers
 - Изображения: TIFF Group3/Fax3 и palette-indexed TIFF, экзотические
   CMYK/YCbCr-варианты `tiff`-крейтом не поддерживаются; base64 в JSON даёт
   крупный вывод на больших сканах.
-- Только CPU/офлайн; GPU не используется. `auto` PdfToAll не изменён;
-  `unidoc` включается явно. Релиз `v0.2.0` и закреплённый SHA CI-ассета в
-  PdfToAll ещё не опубликованы.
+- Только CPU/офлайн; GPU не используется. Релиз `v0.2.0` опубликован
+  2026-12-24 (CI-ассет 43 442 649 Б, SHA-256 `b80dbd97…`), SHA закреплён в
+  PdfToAll (`UNIDOC_PACK_SHA256`), установка из UI/API на Windows x64 работает
+  по умолчанию. `auto` PdfToAll с 2026-12-24 использует установленный `unidoc`
+  (Этапы A+B1+C), сам ничего не скачивает и не ставит.

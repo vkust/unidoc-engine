@@ -53,7 +53,7 @@ PPTX / Markdown.
 | clean OCR UDHR avg F1 / order | **0.9927 / 0.9875** PASS | ≥ 0.95 (держать ≥ 0.99) |
 | synthetic 7/7 avg text F1 / order, table recall, cell acc | **0.9947 / 0.9947, 1.000, 0.9875** | ≥ 0.994, recall 1.0, cell ≥ 0.98 |
 | `unidoc_gate.py` (quarterly, arXiv ResNet/BERT, arctic 76 стр.) | **4/4 PASS** (1.0/1.0; 0.9931/0.9816; 0.9840/0.9744; 0.9984/0.9981, 3 табл.) | без ослабления Phase 1 |
-| zip-пакет | **18 файлов, ~41.2 MiB** (≈43.2 МБ) ≤ 100 MiB | ≤ 100 MiB |
+| zip-пакет (опубликованный CI-ассет v0.2.0) | **18 файлов, 43 442 649 Б (41.43 MiB)**, SHA-256 `b80dbd97…` ≤ 100 MiB | ≤ 100 MiB |
 | RAM: arctic 76 стр. / A4 200 dpi скан | **~35 МБ / 283 МБ** пик | arctic без регрессии, скан ≤ 500 МБ |
 | холодный старт цифрового PDF | **136 мс** (на распакованном пакете) | ≤ 300 мс |
 
@@ -156,14 +156,14 @@ $env:PATH = "$ort;$env:PATH"
   файлами через `gh release create`.
 - URL релизного ассета:
   `https://github.com/vkust/unidoc-engine/releases/download/v0.2.0/unidoc-engine-0.2.0-windows-x64.zip`
-  и `.zip.sha256`. PdfToAll-установщик (`src/pdftoall/unidoc_pack.py`)
-  закрепляет этот URL и SHA-256 из `.zip.sha256`; локальная GNU-сборка
-  отличается по байтам и SHA-256 от CI MSVC-сборки, поэтому пиновать нужно
-  только артефакт релиза. На 2026-12-24 тег `v0.2.0` ещё не опубликован:
-  константа `UNIDOC_PACK_SHA256` в PdfToAll пуста (установка из UI/API
-  отказывает с понятной ошибкой до установки SHA из CI-ассета), а
-  `release.yml` — новый workflow, который впервые отработает end-to-end на
-  этом теге (локально проверены эквивалентные команды и `package.ps1`).
+  и `.zip.sha256`. Релиз `v0.2.0` опубликован 2026-12-24: `release.yml` прошёл
+  end-to-end на Windows x64 MSVC, CI-ассет — **43 442 649 Б (41.43 MiB)**, SHA-256
+  `b80dbd97281c1a5741b2115f26737400066068093d3883566e8008a1ea3c2e50` (из
+  `.zip.sha256`). PdfToAll-установщик (`src/pdftoall/unidoc_pack.py`)
+  закрепляет этот URL и SHA-256 в `UNIDOC_PACK_SHA256`, поэтому установка из
+  UI/API на Windows x64 работает по умолчанию без env. Локальная GNU-сборка
+  (43 213 751 Б, SHA-256 `8f06c8db…`) отличается по байтам и SHA-256 от CI
+  MSVC-сборки и для пина не используется.
 
 ## Модели OCR
 
@@ -232,14 +232,17 @@ PDFium (`pdfium-bundled/bundled`) распаковалась в кэш. Найд
 `unidoc-engine.exe` работает без репозитория и без переменных окружения
 (модели и DLL лежат рядом).
 
-Финальная локальная GNU-сборка `0.2.0` (2026-12-24): **18 записей**, около
-**41.2 МиБ** (≈43,2 МБ), модели 29 694 871 Б (28.32 MiB); точный размер,
-SHA-256 архива и таблица содержимого — в
+Опубликованный CI-ассет `v0.2.0` (2026-12-24): **18 записей**, **43 442 649 Б
+(41.43 MiB)**, SHA-256
+`b80dbd97281c1a5741b2115f26737400066068093d3883566e8008a1ea3c2e50` (MSVC;
+закреплён в PdfToAll). Локальная GNU-сборка `0.2.0` (не релизный ассет, для
+сравнения/разработки): **18 записей**, **43 213 751 Б (41.21 MiB)** (≈43,2 МБ),
+SHA-256 `8f06c8dbd60df63a085df789b914a6930f8f6fc40927bf118932394ef848798a`;
+модели 29 694 871 Б (28.32 MiB). Точный размер, SHA-256 архива и таблица
+содержимого — в
 [docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md)
 (в сам README точный размер/SHA не вшиваются: README входит в архив и менял
-бы его байты и хеш). Это артефакт локальной GNU-сборки; CI-релиз собирает
-MSVC-бинарник с другим SHA-256, и PdfToAll-установщик пинит только SHA из
-опубликованного `.zip.sha256` релиза `v0.2.0`.
+бы его байты и хеш).
 
 ## Ограничения
 
@@ -267,8 +270,12 @@ MSVC-бинарник с другим SHA-256, и PdfToAll-установщик 
 - Только CPU (ONNX Runtime 1.31), офлайн после установки моделей; RAM: пик
   ~35 МБ на 76-стр. цифровом arctic, ~283 МБ на A4 200 dpi скане (бюджет
   500 МБ); холодный старт цифрового PDF 136 мс (бюджет 300 мс).
-- `auto` в PdfToAll не изменён: `unidoc` включается только явно; движок
-  ставится отдельным UniDoc-пакетом (не engine pack).
+- `auto` в PdfToAll с 2026-12-24 использует установленный `unidoc` (Этапы
+  A+B1+C): простой цифровой PDF → `unidoc` (иначе `native`), формы с
+  доминирующей merged-таблицей → всегда `native`, multi-column →
+  `docling`→`marker`→`unidoc`→`native`, сканы/изображения →
+  `marker`→`unidoc`→`docling`→ошибка; сам `auto` ничего не скачивает и не
+  ставит, движок ставится отдельным UniDoc-пакетом (не engine pack).
 
 ## Использование
 
@@ -302,14 +309,17 @@ grayscale.
 PdfToAll ищет бинарник через `UNIDOC_ENGINE_BIN` (или установленный
 UniDoc-пакет `%LOCALAPPDATA%\PdfToAll\unidoc`, `PATH`, рядом с Python),
 каталог моделей — через `UNIDOC_MODELS_DIR` или `models/` рядом с exe.
-Включается явно: `-e unidoc` в CLI, `engine=unidoc` в API/заданиях или пункт
-`UniDoc` в десктоп-оболочке. В Phase 2 пакет `0.2.0` ставится/удаляется из
-UI/API PdfToAll (`GET/POST/DELETE /unidoc-pack`, `%LOCALAPPDATA%\PdfToAll\unidoc`,
-проверка SHA-256/лимитов/zip-slip, атомарная замена); до публикации релиза
-`v0.2.0` константа `UNIDOC_PACK_SHA256` пуста и установка требует явного
-`PDFTOALL_UNIDOC_PACK_SHA256`. `auto` пока выбирает только
-`native`/`docling`/`marker`; движок не входит в engine pack. Подробности,
-переменные, ограничения и memo о возможном включении в `auto` — в
+Включается явно (`-e unidoc` в CLI, `engine=unidoc` в API/заданиях или пункт
+`UniDoc` в десктоп-оболочке) и с 2026-12-24 участвует в `auto`, если пакет/
+бинарник установлен (`available_engines()["unidoc"]`; сам `auto` ничего не
+скачивает). Пакет `0.2.0` ставится/удаляется из UI/API PdfToAll
+(`GET/POST/DELETE /unidoc-pack`, `%LOCALAPPDATA%\PdfToAll\unidoc`, проверка
+SHA-256/лимитов/zip-slip, атомарная замена); релиз `v0.2.0` опубликован,
+SHA CI-ассета закреплён в `UNIDOC_PACK_SHA256`, поэтому установка на Windows x64
+работает по умолчанию без env (`PDFTOALL_UNIDOC_PACK_URL`/
+`PDFTOALL_UNIDOC_PACK_SHA256` и `UNIDOC_ENGINE_BIN` остаются для переопределения/
+dev). Движок не входит в engine pack. Подробности, переменные, ограничения и
+решение по `auto` — в
 [PdfToAll docs/unidoc.md](https://github.com/vkust/PdfToAll/blob/main/docs/unidoc.md)
 и [решении по auto](https://github.com/vkust/PdfToAll/blob/main/docs/superpowers/specs/2026-12-24-unidoc-auto-decision.md).
 
