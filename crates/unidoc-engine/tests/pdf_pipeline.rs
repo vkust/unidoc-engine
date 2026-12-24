@@ -487,6 +487,76 @@ fn digital_table_text_is_not_duplicated_in_paragraphs() {
 }
 
 #[test]
+fn form_grid_fixture_produces_multiple_tables_and_keeps_outside_text() {
+    let doc = parse_pdf(&fixture("form_grid.pdf"), &ParseOptions::default()).unwrap();
+    let tables: Vec<_> = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Table)
+        .collect();
+    assert_eq!(tables.len(), 4);
+    let paragraphs: String = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind != BlockKind::Table)
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        paragraphs.contains("Vendor registration form"),
+        "{paragraphs}"
+    );
+    assert!(
+        paragraphs.contains("Submit the signed form"),
+        "{paragraphs}"
+    );
+    // Cell text inside the extracted grids must not leak into body blocks.
+    assert!(!paragraphs.contains("Widget"), "{paragraphs}");
+    assert!(!paragraphs.contains("Reference number"), "{paragraphs}");
+    assert!(!paragraphs.contains("Revenue"), "{paragraphs}");
+    // Table blocks themselves carry no loose paragraph text.
+    for table in &tables {
+        assert!(table.text.is_empty(), "{:?}", table.text);
+    }
+}
+
+#[test]
+fn borderless_table_fixture_extracts_table_and_prose_stays_table_free() {
+    let doc = parse_pdf(&fixture("borderless_table.pdf"), &ParseOptions::default()).unwrap();
+    let tables: Vec<_> = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Table)
+        .collect();
+    assert_eq!(tables.len(), 1);
+    let rows = &tables[0].table.as_ref().unwrap().rows;
+    assert_eq!(rows[0], vec!["Region", "Q1", "Q2", "Q3", "Q4"]);
+    assert_eq!(rows[1], vec!["EMEA", "12.4", "14.1", "15.0", "16.2"]);
+    let paragraphs: String = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|b| b.kind != BlockKind::Table)
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        paragraphs.contains("Quarterly sales by region"),
+        "{paragraphs}"
+    );
+    assert!(paragraphs.contains("Figures are unaudited"), "{paragraphs}");
+    assert!(!paragraphs.contains("EMEA"), "{paragraphs}");
+
+    let prose = parse_pdf(&fixture("prose_no_tables.pdf"), &ParseOptions::default()).unwrap();
+    assert!(prose.pages[0]
+        .blocks
+        .iter()
+        .all(|b| b.kind != BlockKind::Table));
+    let text = join_text(&prose);
+    assert!(text.contains("ACME Research Institute"), "{text}");
+    assert!(text.contains("Draft for internal review"), "{text}");
+}
+
+#[test]
 fn serialized_document_matches_pdftoall_json_contract() {
     let doc = parse_pdf(&fixture("quarterly-review.pdf"), &ParseOptions::default()).unwrap();
     let value = serde_json::to_value(&doc).unwrap();

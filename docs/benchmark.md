@@ -251,3 +251,54 @@ cd C:\Users\vkust\Yandex.Disk\projects\unidoc-engine
 поэтому DLL можно положить рядом с exe (в архиве) или указать переменной
 (в CI workflow `.github/workflows/ci.yml` скачивает ONNX Runtime 1.31.0 и
 выставляет `ORT_DYLIB_PATH`/`PATH`).
+
+## 8. Векторные таблицы и формы (Phase 2 Task 5)
+
+Диагностика публичного табличного гейта (`unidoc_phase2_gate.py`, первые
+4 стр. каждого PDF, `benchmarks/public_corpus/`):
+
+- `arxiv_bert`: 5 «таблиц» native — это не академические таблицы, а
+  прямоугольные боксы внутри Figure 1 (синие/жёлтые/зелёные панели
+  архитектуры BERT); `arxiv_attention` и `arxiv_resnet` — 0. UniDoc
+  сохраняет рисунок как image-блок и не превращает его в таблицы (0).
+- `irs_w9` (W-9): native находит 5 таблиц (частичная сетка полей, SSN, вложенная
+  SSN-подсетка, EIN, таблица IF/THEN на стр. 3). UniDoc теперь находит **8**:
+  на стр. 1 три секции формы (поля 1–2; 3a/3b + правая колонка 4; поля 5–7 +
+  Requester), сетка SSN (строка-подпись + 7/9 боксов через зазор 2 pt), сетка
+  EIN, строка подписи; на стр. 3 таблица IF/THEN; на стр. 4 двухколоночная
+  таблица «IF the payment is for… / THEN the payment is exempt for…» с
+  открытыми боковыми границами (native её пропускает).
+- `un_udhr_ru`, `un_udhr_en`, `scan_udhr_ru`: 0 у обоих движков.
+
+Что изменено в `crates/unidoc-layout/src/tables.rs`:
+
+- `JOIN_TOLERANCE = 3 pt` для связности правил (зазор между подписью и
+  боксами цифр), при этом кластеризация координат остаётся 1 pt — диаграммы
+  ResNet не сшиваются в ложные сетки; тонкие пустые полосы ≤3 pt без правил и
+  текста схлопываются.
+- Секции формы разделяются по смене внешних вертикальных границ; обычные
+  таблицы с пропущенными внутренними разделителями (colspan/rowspan)
+  остаются одной таблицей.
+- Частичные границы: при отсутствии внешних вертикалей (или только одном
+  внутреннем разделителе) крайние колонки восстанавливаются по повторяющимся
+  (≥2 уровня строк) концам горизонтальных правил.
+- Borderless-эвристика: ≥3 выровненных строк и ≥3 колонок (или 4 строки и 2
+  колонки с числовой колонкой), короткие ячейки ≤5 слов, выравнивание левого
+  или правого края колонки, зазор ≥10 pt; проза и двухколоночный текст
+  отбрасываются. Текст внутри таблиц исключается из абзацев.
+- Фикстуры и генератор: `scripts/make_form_fixtures.py` →
+  `tests/fixtures/form_grid.pdf` (несколько сеток, merged cells, белые
+  заливки, частичная рамка, зазор 2 pt, вертикальный заголовок, чекбоксы и
+  одиночная рамка-не-таблица), `borderless_table.pdf`,
+  `prose_no_tables.pdf` (letterhead/подчёркивание/две колонки/рамка).
+
+Проверка (release exe, `unidoc_phase2_gate.py --bin …`): exit 0, все гейты
+PASS — dirty 0.9698/0.8847, camera 0.9617/0.9147, handwriting
+0.5848/0.5363, tables **unidoc 8 / native 10, recall 0.8000, ложных таблиц
+0** (на native=0 документах: attention, resnet, BERT, UDHR ru/en, scan — 0).
+`unidoc_gate.py`: 4/4 PASS (quarterly 1.0/1.0, 2 табл.; ResNet 0.9931/0.9816;
+BERT 0.9840/0.9744; arctic 0.9984/0.9981, 76 стр., 3 табл.). Синтетика
+`run_benchmark.py --engines unidoc`: 7/7, avg F1/order 0.9947/0.9947, table
+recall 1.000, cell accuracy 0.9875. `cargo test --workspace`: 229 passed,
+0 failed; `cargo fmt --check`, `cargo clippy --workspace --all-targets --
+-D warnings`, `cargo deny check licenses bans advisories` — чисто.

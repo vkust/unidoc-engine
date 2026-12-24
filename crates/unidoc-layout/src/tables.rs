@@ -14,14 +14,32 @@ use unidoc_pdf::{GraphicKind, GraphicPrimitive, PdfChar};
 use crate::lines::{clean_font_name, is_bold_font, is_italic_font, lines_from_chars};
 use crate::point_in_bbox;
 
-/// Edge clustering tolerance in PDF points (`ingest.py::_cluster_edges`).
+/// Edge clustering/snap tolerance in PDF points. Matches pdfplumber's default
+/// 3 pt snap/join tolerance: forms often leave a 2-3 pt gap between a caption
+/// rule and the boxed digit cells underneath it (W-9 SSN/EIN fields).
 const CLUSTER_TOLERANCE: f64 = 1.0;
+/// Connectivity tolerance for rules: forms can leave a 2-3 pt gap between a
+/// caption rule and the boxed cells below it. Edge coordinates are still
+/// clustered tightly so unrelated diagram lines do not snap into grids.
+const JOIN_TOLERANCE: f64 = 3.0;
 /// Rectangles with a thinner side are rules, not filled boxes.
 const THIN_RECT: f64 = 3.0;
 /// Share of a row band/column band a divider must cover to count as present.
 const COVERAGE_MIN: f64 = 0.6;
 /// Characters within this distance outside a cell still belong to it.
 const CELL_PAD: f64 = 1.0;
+/// Borderless tables need at least this many aligned rows (3+ columns).
+const BORDERLESS_MIN_ROWS: usize = 3;
+/// Two-column borderless candidates need one more row of evidence.
+const BORDERLESS_MIN_ROWS_TWO_COLS: usize = 4;
+/// Cells with more words than this are prose, not table cells.
+const BORDERLESS_MAX_CELL_WORDS: usize = 5;
+/// Borderless columns must be aligned to this tolerance (left or right).
+const BORDERLESS_ALIGN_TOLERANCE: f64 = 4.0;
+/// Minimum horizontal gap between borderless table cells.
+const BORDERLESS_MIN_GAP: f64 = 10.0;
+/// Padding around the content extent when building borderless cell boxes.
+const BORDERLESS_PAD: f64 = 1.0;
 
 #[derive(Debug, Clone)]
 struct Horizontal {
@@ -96,11 +114,18 @@ impl Grid {
         if edge == 0 || edge >= self.n_cols() {
             return true;
         }
+        self.vertical_edge_present(row, edge)
+    }
+
+    /// True when there is an actual vertical rule (or stacked cell edge) on
+    /// `edge` covering most of row band `row`, including outer edges. Used to
+    /// detect where a form's column structure changes between row groups.
+    fn vertical_edge_present(&self, row: usize, edge: usize) -> bool {
         let top = self.row_edges[row];
         let bottom = self.row_edges[row + 1];
         let height = bottom - top;
         if height <= 0.0 {
-            return true;
+            return false;
         }
         coverage_in(&self.col_intervals[edge], top, bottom) >= COVERAGE_MIN * height
     }
@@ -415,7 +440,7 @@ fn connected_components(horizontal: &[Horizontal], vertical: &[Vertical]) -> Vec
                     vertical[i].y1,
                     vertical[j].y0,
                     vertical[j].y1,
-                    CLUSTER_TOLERANCE,
+                    JOIN_TOLERANCE,
                 )
             {
                 dsu.union(nh + i, nh + j);
@@ -424,10 +449,10 @@ fn connected_components(horizontal: &[Horizontal], vertical: &[Vertical]) -> Vec
     }
     for (hi, h) in horizontal.iter().enumerate() {
         for (vi, v) in vertical.iter().enumerate() {
-            if v.x >= h.x0 - CLUSTER_TOLERANCE
-                && v.x <= h.x1 + CLUSTER_TOLERANCE
-                && h.y >= v.y0 - CLUSTER_TOLERANCE
-                && h.y <= v.y1 + CLUSTER_TOLERANCE
+            if v.x >= h.x0 - JOIN_TOLERANCE
+                && v.x <= h.x1 + JOIN_TOLERANCE
+                && h.y >= v.y0 - JOIN_TOLERANCE
+                && h.y <= v.y1 + JOIN_TOLERANCE
             {
                 dsu.union(hi, nh + vi);
             }
@@ -497,7 +522,9 @@ fn grid_from_component(
         .collect();
     let row_edges = cluster_values(&ys, CLUSTER_TOLERANCE);
     let col_edges = cluster_values(&xs, CLUSTER_TOLERANCE);
-    if row_edges.len() < 2 || col_edges.len() < 2 {
+    // A partial-border form grid may only have one internal vertical divider;
+    // its outer column boundaries are inferred from the horizontal rules.
+    if row_edges.len() < 2 || col_edges.is_empty() {
         return None;
     }
 
@@ -527,6 +554,264 @@ fn grid_from_component(
         row_intervals,
         col_intervals,
     })
+}
+
+/// Consecutive row bands that share the same outer vertical borders.
+///
+/// A ruled form can stack several independent grids in one connected drawing
+/// (the W-9 form has name fields, classification boxes, address fields and
+/// signature blocks sharing a left border). Splitting only when the *outer*
+/// vertical boundaries change keeps ordinary tables with missing internal
+/// dividers (merged cells) together.
+#[derive(Debug, Clone)]
+struct RowGroup {
+    start: usize,
+    end: usize,
+    key: Option<(usize, usize)>,
+    edges: Vec<usize>,
+}
+
+fn row_active_edges(grid: &Grid, row: usize) -> Vec<usize> {
+    (0..grid.col_edges.len())
+        .filter(|&edge| grid.vertical_edge_present(row, edge))
+        .collect()
+}
+
+fn split_row_groups(grid: &Grid) -> Vec<RowGroup> {
+    let mut groups: Vec<RowGroup> = Vec::new();
+    for row in 0..grid.n_rows() {
+        let active = row_active_edges(grid, row);
+        if active.is_empty() {
+            // Row bands without any vertical rule inherit the previous group
+            // so an open-ended form section stays part of its table.
+            if let Some(last) = groups.last_mut() {
+                last.end = row;
+                continue;
+            }
+            groups.push(RowGroup {
+                start: row,
+                end: row,
+                key: None,
+                edges: Vec::new(),
+            });
+            continue;
+        }
+        let key = Some((active[0], active[active.len() - 1]));
+        if let Some(last) = groups.last_mut() {
+            if last.key == key {
+                last.end = row;
+                for edge in active {
+                    if !last.edges.contains(&edge) {
+                        last.edges.push(edge);
+                    }
+                }
+                continue;
+            }
+        }
+        groups.push(RowGroup {
+            start: row,
+            end: row,
+            key,
+            edges: active,
+        });
+    }
+
+    // A trailing single row whose dividers are a subset of the previous group
+    // is a full-width merged continuation row (e.g. W-9 line 7 below the
+    // two-column address fields), not a separate one-cell table.
+    let mut merged: Vec<RowGroup> = Vec::new();
+    for group in groups {
+        if let Some(previous) = merged.last_mut() {
+            if group.start == group.end
+                && group.edges.iter().all(|edge| previous.edges.contains(edge))
+            {
+                previous.end = group.end;
+                continue;
+            }
+        }
+        merged.push(group);
+    }
+    merged
+}
+
+/// Extreme x coordinates supported by horizontal-rule segment endpoints on at
+/// least two distinct row levels of the group. Partial-border tables draw
+/// horizontal rules (often split at dividers) without outer vertical strokes;
+/// their outer column boundaries are the leftmost/rightmost recurring
+/// endpoints. Single underlines and letterhead rules fail the two-row check.
+fn implicit_outer_boundaries(
+    component: &Component,
+    horizontal: &[Horizontal],
+    full_row_edges: &[f64],
+    start_row: usize,
+    end_row: usize,
+) -> (Option<f64>, Option<f64>) {
+    let mut points: Vec<(f64, usize)> = Vec::new();
+    for &index in &component.horizontal {
+        let segment = &horizontal[index];
+        let row = nearest_index(full_row_edges, segment.y);
+        if row < start_row || row > end_row {
+            continue;
+        }
+        points.push((segment.x0, row));
+        points.push((segment.x1, row));
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut candidates: Vec<f64> = Vec::new();
+    let mut index = 0;
+    while index < points.len() {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        let mut rows: Vec<usize> = Vec::new();
+        let mut mean = points[index].0;
+        while index < points.len() && (points[index].0 - mean).abs() <= CLUSTER_TOLERANCE {
+            let (x, row) = points[index];
+            sum += x;
+            count += 1;
+            mean = sum / count as f64;
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+            index += 1;
+        }
+        if rows.len() >= 2 {
+            candidates.push(mean);
+        }
+    }
+    (candidates.first().copied(), candidates.last().copied())
+}
+
+fn region_grid(
+    full: &Grid,
+    component: &Component,
+    horizontal: &[Horizontal],
+    vertical: &[Vertical],
+    group: &RowGroup,
+) -> Option<Grid> {
+    let all_rows = group.start == 0 && group.end + 1 == full.n_rows();
+    let mut edges: Vec<f64> = if all_rows {
+        full.col_edges.clone()
+    } else {
+        let mut selected: Vec<usize> = group.edges.clone();
+        selected.sort_unstable();
+        selected.dedup();
+        selected
+            .into_iter()
+            .map(|edge| full.col_edges[edge])
+            .collect()
+    };
+    edges.sort_by(|a, b| a.total_cmp(b));
+
+    let (left_endpoint, right_endpoint) = implicit_outer_boundaries(
+        component,
+        horizontal,
+        &full.row_edges,
+        group.start,
+        group.end + 1,
+    );
+    if let Some(left) = left_endpoint {
+        if edges
+            .first()
+            .is_none_or(|&edge| left < edge - CLUSTER_TOLERANCE)
+        {
+            edges.push(left);
+        }
+    }
+    if let Some(right) = right_endpoint {
+        if edges
+            .last()
+            .is_none_or(|&edge| right > edge + CLUSTER_TOLERANCE)
+        {
+            edges.push(right);
+        }
+    }
+    edges.sort_by(|a, b| a.total_cmp(b));
+    let mut col_edges: Vec<f64> = Vec::new();
+    for edge in edges {
+        if col_edges
+            .last()
+            .is_none_or(|&last| edge - last > CLUSTER_TOLERANCE * 0.01)
+        {
+            col_edges.push(edge);
+        }
+    }
+    if col_edges.len() < 2 {
+        return None;
+    }
+
+    let row_edges = full.row_edges[group.start..=group.end + 1].to_vec();
+    let row_intervals = full.row_intervals[group.start..=group.end + 1].to_vec();
+    let mut col_intervals: Vec<Vec<(f64, f64)>> = vec![Vec::new(); col_edges.len()];
+    for &index in &component.vertical {
+        let segment = &vertical[index];
+        let edge = nearest_index(&col_edges, segment.x);
+        if (col_edges[edge] - segment.x).abs() <= CLUSTER_TOLERANCE + 1e-6 {
+            col_intervals[edge].push((segment.y0, segment.y1));
+        }
+    }
+    for intervals in &mut col_intervals {
+        merge_intervals(intervals);
+    }
+    Some(Grid {
+        col_edges,
+        row_edges,
+        row_intervals,
+        col_intervals,
+    })
+}
+
+/// Collapse empty paper-thin row bands between nearly touching horizontal
+/// rules (for example a caption rule 2 pt above a row of boxed digits).
+/// Only bands shorter than [`JOIN_TOLERANCE`] with no vertical rule crossing
+/// them and no glyph inside are merged; real rows are never touched.
+fn collapse_thin_empty_rows(mut grid: Grid, chars: &[PdfChar]) -> Grid {
+    let mut row = 0usize;
+    while row + 1 < grid.row_edges.len() {
+        let top = grid.row_edges[row];
+        let bottom = grid.row_edges[row + 1];
+        let height = bottom - top;
+        if height <= 0.0 {
+            grid.row_edges.remove(row + 1);
+            let mut intervals = std::mem::take(&mut grid.row_intervals[row]);
+            if row + 1 < grid.row_intervals.len() {
+                intervals.extend(grid.row_intervals[row + 1].clone());
+                merge_intervals(&mut intervals);
+                grid.row_intervals.remove(row + 1);
+            }
+            grid.row_intervals[row] = intervals;
+            continue;
+        }
+        if height <= JOIN_TOLERANCE {
+            let crossed = grid
+                .col_intervals
+                .iter()
+                .any(|intervals| coverage_in(intervals, top, bottom) > 1e-6);
+            let x0 = grid.col_edges[0];
+            let x1 = grid.col_edges[grid.col_edges.len() - 1];
+            let contains_text = chars.iter().any(|ch| {
+                if !is_text_char(ch) {
+                    return false;
+                }
+                let cx = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+                let cy = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+                cy >= top && cy <= bottom && cx >= x0 && cx <= x1
+            });
+            if !crossed && !contains_text {
+                let merged = (top + bottom) / 2.0;
+                grid.row_edges[row] = merged;
+                grid.row_edges.remove(row + 1);
+                let mut intervals = std::mem::take(&mut grid.row_intervals[row]);
+                intervals.extend(grid.row_intervals[row + 1].clone());
+                merge_intervals(&mut intervals);
+                grid.row_intervals[row] = intervals;
+                grid.row_intervals.remove(row + 1);
+                continue;
+            }
+        }
+        row += 1;
+    }
+    grid
 }
 
 fn cell_fill(bbox: BBox, fills: &[(BBox, String)]) -> String {
@@ -892,7 +1177,8 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     cell.pad_bottom = round2((bottom - text_bottom).max(0.0));
 }
 
-/// Extract tables drawn as vector grids on one page.
+/// Extract tables drawn as vector grids or as strongly aligned borderless
+/// columns on one page.
 ///
 /// `primitives` are the page's vector paths and `chars` its text-layer
 /// characters (same top-left origin PDF points). Each table is returned as a
@@ -903,6 +1189,36 @@ pub fn extract_vector_tables(
     _page_width: f64,
     _page_height: f64,
 ) -> Vec<Block> {
+    let mut blocks = extract_grid_tables(primitives, chars);
+    let table_boxes: Vec<BBox> = blocks.iter().map(|block| block.bbox).collect();
+    let remaining: Vec<PdfChar> = if table_boxes.is_empty() {
+        chars.to_vec()
+    } else {
+        chars
+            .iter()
+            .filter(|ch| {
+                let cx = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+                let cy = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+                !table_boxes
+                    .iter()
+                    .any(|bbox| point_in_bbox(bbox, cx, cy, 0.5))
+            })
+            .cloned()
+            .collect()
+    };
+    blocks.extend(extract_borderless_tables(&remaining));
+
+    blocks.sort_by(|a, b| {
+        a.bbox[1]
+            .total_cmp(&b.bbox[1])
+            .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
+            .then_with(|| a.bbox[3].total_cmp(&b.bbox[3]))
+            .then_with(|| a.bbox[2].total_cmp(&b.bbox[2]))
+    });
+    blocks
+}
+
+fn extract_grid_tables(primitives: &[GraphicPrimitive], chars: &[PdfChar]) -> Vec<Block> {
     if primitives.is_empty() {
         return Vec::new();
     }
@@ -915,130 +1231,578 @@ pub fn extract_vector_tables(
 
     let mut blocks = Vec::new();
     for component in &components {
-        let Some(grid) = grid_from_component(component, &horizontal, &vertical) else {
+        let Some(full_grid) = grid_from_component(component, &horizontal, &vertical) else {
             continue;
         };
-        let n_rows = grid.n_rows();
-        let n_cols = grid.n_cols();
-        if n_rows == 0 || n_cols == 0 {
-            continue;
-        }
-
-        let mut cells: Vec<Vec<Option<TableCell>>> = vec![vec![None; n_cols]; n_rows];
-        let mut covered = vec![vec![false; n_cols]; n_rows];
-
-        for row in 0..n_rows {
-            for col in 0..n_cols {
-                if covered[row][col] {
-                    continue;
-                }
-                let mut col_end = col + 1;
-                while col_end < n_cols
-                    && !grid.vertical_present(row, col_end)
-                    && !covered[row][col_end]
-                {
-                    col_end += 1;
-                }
-                let cell_x0 = grid.col_edges[col];
-                let cell_x1 = grid.col_edges[col_end];
-
-                let mut row_end = row + 1;
-                while row_end < n_rows {
-                    let free = (col..col_end).all(|cc| !covered[row_end][cc]);
-                    if !free {
-                        break;
-                    }
-                    if grid.horizontal_coverage(row_end, cell_x0, cell_x1) >= COVERAGE_MIN {
-                        break;
-                    }
-                    if !grid.vertical_present(row_end, col)
-                        || !grid.vertical_present(row_end, col_end)
-                    {
-                        break;
-                    }
-                    row_end += 1;
-                }
-                let cell_y0 = grid.row_edges[row];
-                let cell_y1 = grid.row_edges[row_end];
-                let cell_bbox = [cell_x0, cell_y0, cell_x1, cell_y1];
-
-                let mut cell = TableCell {
-                    bbox: Some(round_bbox(cell_bbox)),
-                    rowspan: (row_end - row) as u32,
-                    colspan: (col_end - col) as u32,
-                    fill: cell_fill(cell_bbox, &fills),
-                    ..TableCell::default()
-                };
-                fill_cell_text(&mut cell, cell_bbox, chars);
-                cells[row][col] = Some(cell);
-
-                for (rr, row_covered) in covered.iter_mut().enumerate().take(row_end).skip(row) {
-                    for (cc, slot) in row_covered.iter_mut().enumerate().take(col_end).skip(col) {
-                        if rr != row || cc != col {
-                            *slot = true;
-                        }
-                    }
-                }
+        for group in split_row_groups(&full_grid) {
+            let Some(grid) = region_grid(&full_grid, component, &horizontal, &vertical, &group)
+            else {
+                continue;
+            };
+            let grid = collapse_thin_empty_rows(grid, chars);
+            if let Some(block) = table_block_from_grid(&grid, &fills, primitives, chars) {
+                blocks.push(block);
             }
         }
+    }
+    blocks
+}
 
-        let mut rows: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
-        for (row_index, row_cells) in cells.iter().enumerate() {
-            for (col_index, cell) in row_cells.iter().enumerate() {
-                if let Some(cell) = cell {
-                    if !cell.text.is_empty() {
-                        rows[row_index][col_index] = cell.text.clone();
-                    }
-                }
-            }
-        }
-
-        // Diagram boxes and figure axis grids form small "tables" around a
-        // single label; a real table carries at least two non-empty cells.
-        // A rotated single-cell strip is allowed: that is how vertical table
-        // headers are tested (and occasionally appear).
-        let non_empty_cells = rows
-            .iter()
-            .flatten()
-            .filter(|text| !text.trim().is_empty())
-            .count();
-        let rotated_cell = cells
-            .iter()
-            .flatten()
-            .flatten()
-            .any(|cell| cell.rotation != 0.0);
-        if non_empty_cells < 2 && !rotated_cell {
-            continue;
-        }
-
-        let table_bbox = [
-            grid.col_edges[0],
-            grid.row_edges[0],
-            grid.col_edges[n_cols],
-            grid.row_edges[n_rows],
-        ];
-        let (border_color, border_width) = border_style(primitives, table_bbox);
-        let table = Table {
-            rows,
-            bbox: Some(round_bbox(table_bbox)),
-            col_edges: grid.col_edges.iter().map(|value| round2(*value)).collect(),
-            row_edges: grid.row_edges.iter().map(|value| round2(*value)).collect(),
-            cells,
-            border_color,
-            border_width,
-        };
-
-        let mut block = Block::new(BlockKind::Table, round_bbox(table_bbox));
-        block.table = Some(table);
-        blocks.push(block);
+fn table_block_from_grid(
+    grid: &Grid,
+    fills: &[(BBox, String)],
+    primitives: &[GraphicPrimitive],
+    chars: &[PdfChar],
+) -> Option<Block> {
+    let n_rows = grid.n_rows();
+    let n_cols = grid.n_cols();
+    if n_rows == 0 || n_cols == 0 {
+        return None;
     }
 
-    blocks.sort_by(|a, b| {
-        a.bbox[1]
-            .total_cmp(&b.bbox[1])
+    let mut cells: Vec<Vec<Option<TableCell>>> = vec![vec![None; n_cols]; n_rows];
+    let mut covered = vec![vec![false; n_cols]; n_rows];
+
+    for row in 0..n_rows {
+        for col in 0..n_cols {
+            if covered[row][col] {
+                continue;
+            }
+            let mut col_end = col + 1;
+            while col_end < n_cols && !grid.vertical_present(row, col_end) && !covered[row][col_end]
+            {
+                col_end += 1;
+            }
+            let cell_x0 = grid.col_edges[col];
+            let cell_x1 = grid.col_edges[col_end];
+
+            let mut row_end = row + 1;
+            while row_end < n_rows {
+                let free = (col..col_end).all(|cc| !covered[row_end][cc]);
+                if !free {
+                    break;
+                }
+                if grid.horizontal_coverage(row_end, cell_x0, cell_x1) >= COVERAGE_MIN {
+                    break;
+                }
+                if !grid.vertical_present(row_end, col) || !grid.vertical_present(row_end, col_end)
+                {
+                    break;
+                }
+                row_end += 1;
+            }
+            let cell_y0 = grid.row_edges[row];
+            let cell_y1 = grid.row_edges[row_end];
+            let cell_bbox = [cell_x0, cell_y0, cell_x1, cell_y1];
+
+            let mut cell = TableCell {
+                bbox: Some(round_bbox(cell_bbox)),
+                rowspan: (row_end - row) as u32,
+                colspan: (col_end - col) as u32,
+                fill: cell_fill(cell_bbox, fills),
+                ..TableCell::default()
+            };
+            fill_cell_text(&mut cell, cell_bbox, chars);
+            cells[row][col] = Some(cell);
+
+            for (rr, row_covered) in covered.iter_mut().enumerate().take(row_end).skip(row) {
+                for (cc, slot) in row_covered.iter_mut().enumerate().take(col_end).skip(col) {
+                    if rr != row || cc != col {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
+    for (row_index, row_cells) in cells.iter().enumerate() {
+        for (col_index, cell) in row_cells.iter().enumerate() {
+            if let Some(cell) = cell {
+                if !cell.text.is_empty() {
+                    rows[row_index][col_index] = cell.text.clone();
+                }
+            }
+        }
+    }
+
+    // Diagram boxes and figure axis grids form small "tables" around a
+    // single label; a real table carries at least two non-empty cells.
+    // A rotated single-cell strip is allowed: that is how vertical table
+    // headers are tested (and occasionally appear).
+    let non_empty_cells = rows
+        .iter()
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
+        .count();
+    let rotated_cell = cells
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|cell| cell.rotation != 0.0);
+    if non_empty_cells < 2 && !rotated_cell {
+        return None;
+    }
+
+    let table_bbox = [
+        grid.col_edges[0],
+        grid.row_edges[0],
+        grid.col_edges[n_cols],
+        grid.row_edges[n_rows],
+    ];
+    let (border_color, border_width) = border_style(primitives, table_bbox);
+    let table = Table {
+        rows,
+        bbox: Some(round_bbox(table_bbox)),
+        col_edges: grid.col_edges.iter().map(|value| round2(*value)).collect(),
+        row_edges: grid.row_edges.iter().map(|value| round2(*value)).collect(),
+        cells,
+        border_color,
+        border_width,
+    };
+
+    let mut block = Block::new(BlockKind::Table, round_bbox(table_bbox));
+    block.table = Some(table);
+    Some(block)
+}
+
+fn word_count(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// True for numeric-ish table cells: `12.4`, `1,234`, `58 000`, `31%`, `4.1M`.
+fn numeric_like(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let last = trimmed.chars().last();
+    let suffix = matches!(last, Some('%' | 'M' | 'K' | 'B' | 'x'));
+    let body = if suffix {
+        &trimmed[..trimmed.len() - last.unwrap().len_utf8()]
+    } else {
+        trimmed
+    };
+    let body = body
+        .trim_start_matches(['$', '€', '£', '(', '-', '+'])
+        .trim_end_matches(')');
+    let cleaned: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '\u{a0}')
+        .collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    cleaned.parse::<f64>().is_ok()
+}
+
+#[derive(Debug, Clone)]
+struct BorderlessCell {
+    text: String,
+    bbox: BBox,
+}
+
+fn char_center_y(ch: &PdfChar) -> f64 {
+    (ch.bbox[1] + ch.bbox[3]) / 2.0
+}
+
+fn glyphs_to_cell(glyphs: &[&PdfChar]) -> Option<BorderlessCell> {
+    let first = glyphs.first()?;
+    let mut text = String::new();
+    let mut prev: Option<&PdfChar> = None;
+    let mut bbox = first.bbox;
+    for glyph in glyphs {
+        if let Some(previous) = prev {
+            let gap = glyph.bbox[0] - previous.bbox[2];
+            let threshold = (0.8_f64).max(0.35 * previous.font_size.max(glyph.font_size));
+            if gap > threshold && !text.ends_with(' ') {
+                text.push(' ');
+            }
+        }
+        text.push_str(&glyph.text);
+        bbox[0] = bbox[0].min(glyph.bbox[0]);
+        bbox[1] = bbox[1].min(glyph.bbox[1]);
+        bbox[2] = bbox[2].max(glyph.bbox[2]);
+        bbox[3] = bbox[3].max(glyph.bbox[3]);
+        prev = Some(glyph);
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    Some(BorderlessCell { text, bbox })
+}
+
+/// Group characters into visual rows and split each row into wide-gap cells.
+///
+/// The general line builder splits at detected page gutters, which can merge
+/// sparse numeric columns of a borderless table; here rows are built directly
+/// from glyph geometry with a generous cell-gap threshold instead.
+fn borderless_rows(chars: &[PdfChar]) -> Vec<Vec<BorderlessCell>> {
+    let mut glyphs: Vec<&PdfChar> = chars
+        .iter()
+        .filter(|ch| is_text_char(ch) && !ch.rotated)
+        .collect();
+    glyphs.sort_by(|a, b| {
+        char_center_y(a)
+            .total_cmp(&char_center_y(b))
             .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
-            .then_with(|| a.bbox[3].total_cmp(&b.bbox[3]))
-            .then_with(|| a.bbox[2].total_cmp(&b.bbox[2]))
     });
+    let mut grouped: Vec<Vec<&PdfChar>> = Vec::new();
+    let mut row_center = 0.0;
+    let mut row_size = 10.0_f64;
+    for glyph in glyphs {
+        let center = char_center_y(glyph);
+        if let Some(last) = grouped.last_mut() {
+            let tolerance = (0.35 * row_size.max(glyph.font_size).max(1.0)).max(2.0);
+            if (center - row_center).abs() <= tolerance {
+                last.push(glyph);
+                row_center =
+                    last.iter().map(|ch| char_center_y(ch)).sum::<f64>() / last.len() as f64;
+                row_size = row_size.max(glyph.font_size);
+                continue;
+            }
+        }
+        row_center = center;
+        row_size = glyph.font_size;
+        grouped.push(vec![glyph]);
+    }
+
+    let mut rows: Vec<Vec<BorderlessCell>> = Vec::new();
+    for mut row in grouped {
+        row.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+        let mut cells: Vec<BorderlessCell> = Vec::new();
+        let mut current: Vec<&PdfChar> = Vec::new();
+        for glyph in row {
+            let split = current.last().is_some_and(|previous| {
+                let gap = glyph.bbox[0] - previous.bbox[2];
+                let threshold = (1.5 * previous.font_size.max(glyph.font_size)).max(12.0);
+                gap > threshold
+            });
+            if split {
+                if let Some(cell) = glyphs_to_cell(&current) {
+                    cells.push(cell);
+                }
+                current.clear();
+            }
+            current.push(glyph);
+        }
+        if let Some(cell) = glyphs_to_cell(&current) {
+            cells.push(cell);
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    rows
+}
+
+/// A row whose cells are short, horizontally separated and non-overlapping.
+fn borderless_row(cells: &[BorderlessCell]) -> Option<Vec<BorderlessCell>> {
+    if cells.len() < 2 {
+        return None;
+    }
+    let mut sorted: Vec<BorderlessCell> = cells.to_vec();
+    sorted.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    for cell in &sorted {
+        let text = cell.text.trim();
+        if text.is_empty() || word_count(text) > BORDERLESS_MAX_CELL_WORDS {
+            return None;
+        }
+    }
+    for pair in sorted.windows(2) {
+        let gap = pair[1].bbox[0] - pair[0].bbox[2];
+        if !gap.is_finite() || gap < BORDERLESS_MIN_GAP {
+            return None;
+        }
+    }
+    Some(sorted)
+}
+
+/// Verify aligned columns across a run of candidate rows.
+fn valid_borderless_run(run: &[Vec<BorderlessCell>]) -> bool {
+    let Some(first) = run.first() else {
+        return false;
+    };
+    let cols = first.len();
+    if cols < 2 || run.iter().any(|row| row.len() != cols) {
+        return false;
+    }
+    let min_rows = if cols == 2 {
+        BORDERLESS_MIN_ROWS_TWO_COLS
+    } else {
+        BORDERLESS_MIN_ROWS
+    };
+    if run.len() < min_rows {
+        return false;
+    }
+    for col in 0..cols {
+        let left_min = run
+            .iter()
+            .map(|row| row[col].bbox[0])
+            .fold(f64::INFINITY, f64::min);
+        let left_max = run
+            .iter()
+            .map(|row| row[col].bbox[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let right_min = run
+            .iter()
+            .map(|row| row[col].bbox[2])
+            .fold(f64::INFINITY, f64::min);
+        let right_max = run
+            .iter()
+            .map(|row| row[col].bbox[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let left_aligned = left_max - left_min <= BORDERLESS_ALIGN_TOLERANCE;
+        let right_aligned = right_max - right_min <= BORDERLESS_ALIGN_TOLERANCE;
+        if !left_aligned && !right_aligned {
+            return false;
+        }
+        if col + 1 < cols {
+            let column_right = right_max;
+            let next_left = run
+                .iter()
+                .map(|row| row[col + 1].bbox[0])
+                .fold(f64::INFINITY, f64::min);
+            if next_left - column_right < BORDERLESS_MIN_GAP {
+                return false;
+            }
+        }
+    }
+    if cols == 2 {
+        // Two columns alone are easy to confuse with prose; require a
+        // numeric/short-value column (headers may be the only text cell).
+        let numeric_column = (0..cols).any(|col| {
+            let numeric = run
+                .iter()
+                .filter(|row| numeric_like(&row[col].text))
+                .count();
+            numeric * 5 >= run.len() * 3
+        });
+        if !numeric_column {
+            return false;
+        }
+    }
+    true
+}
+
+fn borderless_table_block(run: &[Vec<BorderlessCell>], chars: &[PdfChar]) -> Option<Block> {
+    let cols = run.first()?.len();
+    let rows_count = run.len();
+    let mut col_min_left = vec![f64::INFINITY; cols];
+    let mut col_max_right = vec![f64::NEG_INFINITY; cols];
+    for row in run {
+        for (col, cell) in row.iter().enumerate() {
+            col_min_left[col] = col_min_left[col].min(cell.bbox[0]);
+            col_max_right[col] = col_max_right[col].max(cell.bbox[2]);
+        }
+    }
+    let mut col_edges: Vec<f64> = Vec::with_capacity(cols + 1);
+    col_edges.push(col_min_left[0] - BORDERLESS_PAD);
+    for &right in &col_max_right {
+        let boundary = right + BORDERLESS_PAD;
+        if boundary <= *col_edges.last().unwrap_or(&f64::NEG_INFINITY) {
+            return None;
+        }
+        col_edges.push(boundary);
+    }
+
+    let row_tops: Vec<f64> = run
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.bbox[1])
+                .fold(f64::INFINITY, f64::min)
+        })
+        .collect();
+    let row_bottoms: Vec<f64> = run
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.bbox[3])
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .collect();
+    let mut row_edges: Vec<f64> = Vec::with_capacity(rows_count + 1);
+    row_edges.push(row_tops[0] - BORDERLESS_PAD);
+    for row in 1..rows_count {
+        let boundary = (row_bottoms[row - 1] + row_tops[row]) / 2.0;
+        if boundary <= *row_edges.last().unwrap_or(&f64::NEG_INFINITY) {
+            return None;
+        }
+        row_edges.push(boundary);
+    }
+    let last = row_bottoms[rows_count - 1] + BORDERLESS_PAD;
+    if last <= *row_edges.last().unwrap_or(&f64::NEG_INFINITY) {
+        return None;
+    }
+    row_edges.push(last);
+
+    let mut cells: Vec<Vec<Option<TableCell>>> = vec![vec![None; cols]; rows_count];
+    let mut rows: Vec<Vec<String>> = vec![vec![String::new(); cols]; rows_count];
+    for row in 0..rows_count {
+        let mut non_empty = 0usize;
+        for col in 0..cols {
+            let bbox = [
+                col_edges[col],
+                row_edges[row],
+                col_edges[col + 1],
+                row_edges[row + 1],
+            ];
+            let mut cell = TableCell {
+                bbox: Some(round_bbox(bbox)),
+                rowspan: 1,
+                colspan: 1,
+                ..TableCell::default()
+            };
+            fill_cell_text(&mut cell, bbox, chars);
+            if !cell.text.trim().is_empty() {
+                non_empty += 1;
+                rows[row][col] = cell.text.clone();
+            }
+            cells[row][col] = Some(cell);
+        }
+        if non_empty < 2 {
+            return None;
+        }
+    }
+
+    let table_bbox = [
+        col_edges[0],
+        row_edges[0],
+        col_edges[cols],
+        row_edges[rows_count],
+    ];
+    let table = Table {
+        rows,
+        bbox: Some(round_bbox(table_bbox)),
+        col_edges: col_edges.iter().map(|value| round2(*value)).collect(),
+        row_edges: row_edges.iter().map(|value| round2(*value)).collect(),
+        cells,
+        border_color: String::new(),
+        border_width: 0.0,
+    };
+    let mut block = Block::new(BlockKind::Table, round_bbox(table_bbox));
+    block.table = Some(table);
+    Some(block)
+}
+
+/// Detect borderless tables from strongly aligned columns of short cells.
+///
+/// Conservative on purpose: at least three aligned rows and three columns
+/// (or four rows, two columns with a numeric/short-value column), aligned
+/// left or right edges per column, short cell text and clear gutters. Prose
+/// paragraphs and two-column pages are rejected.
+fn extract_borderless_tables(chars: &[PdfChar]) -> Vec<Block> {
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let rows = borderless_rows(chars);
+    if rows.len() < BORDERLESS_MIN_ROWS {
+        return Vec::new();
+    }
+    let mut blocks = Vec::new();
+    let mut run: Vec<Vec<BorderlessCell>> = Vec::new();
+    let mut run_cols = 0usize;
+
+    fn flush(run: &mut Vec<Vec<BorderlessCell>>, blocks: &mut Vec<Block>, chars: &[PdfChar]) {
+        if valid_borderless_run(run) {
+            if let Some(block) = borderless_table_block(run, chars) {
+                blocks.push(block);
+            }
+        }
+        run.clear();
+    }
+
+    for row in rows {
+        let Some(cells) = borderless_row(&row) else {
+            flush(&mut run, &mut blocks, chars);
+            run_cols = 0;
+            continue;
+        };
+        if !run.is_empty() && cells.len() != run_cols {
+            flush(&mut run, &mut blocks, chars);
+            run_cols = 0;
+        }
+        if run.is_empty() {
+            run_cols = cells.len();
+        }
+        run.push(cells);
+    }
+    flush(&mut run, &mut blocks, chars);
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glyph(text: &str, x: f64, top: f64, size: f64) -> PdfChar {
+        PdfChar {
+            text: text.to_string(),
+            bbox: [x, top, x + size * 0.5, top + size],
+            font_name: "Helvetica".to_string(),
+            font_size: size,
+            bold: false,
+            italic: false,
+            underline: false,
+            color: "#000000".to_string(),
+            rotated: false,
+        }
+    }
+
+    #[test]
+    fn numeric_like_accepts_currency_percent_and_suffixes() {
+        assert!(numeric_like("12.4"));
+        assert!(numeric_like("1,234.56"));
+        assert!(numeric_like("58 000"));
+        assert!(numeric_like("31%"));
+        assert!(numeric_like("4.1M"));
+        assert!(numeric_like("($1,200)"));
+        assert!(!numeric_like("Total"));
+        assert!(!numeric_like(""));
+        assert!(!numeric_like("12 units"));
+    }
+
+    #[test]
+    fn borderless_rows_need_three_aligned_short_columns() {
+        let mut chars = Vec::new();
+        for (row, values) in [
+            ["Item", "Q1", "Q2"],
+            ["Alpha", "12", "34"],
+            ["Beta", "56", "78"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let top = 100.0 + row as f64 * 14.0;
+            for (value, x) in values.iter().zip([50.0, 150.0, 240.0]) {
+                chars.push(glyph(value, x, top, 10.0));
+            }
+        }
+        let tables = extract_borderless_tables(&chars);
+        assert_eq!(tables.len(), 1);
+        let table = tables[0].table.as_ref().unwrap();
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows[0], vec!["Item", "Q1", "Q2"]);
+        assert_eq!(table.rows[2], vec!["Beta", "56", "78"]);
+        assert_eq!(table.cells.len(), 3);
+        assert_eq!(table.cells[0].len(), 3);
+        assert_eq!(table.border_color, "");
+    }
+
+    #[test]
+    fn borderless_rows_reject_two_column_prose() {
+        let mut chars = Vec::new();
+        for row in 0..8 {
+            let top = 100.0 + row as f64 * 14.0;
+            // Six spaced words per column: long prose cells, not table cells.
+            for col_x in [50.0, 315.0] {
+                for word in 0..6 {
+                    chars.push(glyph("word", col_x + word as f64 * 10.0, top, 10.0));
+                }
+            }
+        }
+        assert!(extract_borderless_tables(&chars).is_empty());
+    }
 }
