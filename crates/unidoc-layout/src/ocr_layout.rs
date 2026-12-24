@@ -77,6 +77,12 @@ const ITALIC_MIN_HEIGHT: usize = 8;
 const CROP_PAD: i64 = 2;
 /// Channel spread at or below which the ink colour is reported as `#000000`.
 const GRAY_CHROMA: i32 = 24;
+/// Fills with luma at or below this limit are treated as dark headers: a
+/// caller that knows the cell fill seeds light-on-dark style estimation even
+/// when the automatic dark-background threshold ([`DARK_BACKGROUND_LUMA`]) is
+/// not reached (for example `#4472C4` or `#64748B`). The limit also matches
+/// the borderless fill evidence threshold in `ocr_tables`.
+pub(crate) const FILL_POLARITY_MAX_LUMA: f64 = 160.0;
 
 /// One OCR text line in pixel coordinates of the OCR input image.
 #[derive(Debug, Clone)]
@@ -602,6 +608,77 @@ fn build_line_style(
     style
 }
 
+fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let byte = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// Measure a crop whose cell fill is known: use the fill luma as background
+/// and measure light strokes when the fill is dark/medium-dark. Returns
+/// `None` for light fills or crops without enough light ink so the caller
+/// falls back to normal polarity.
+fn measure_crop_on_fill(image: &RgbImage, pixel_bbox: BBox, fill_luma: f64) -> Option<CropStats> {
+    if !fill_luma.is_finite() || fill_luma > FILL_POLARITY_MAX_LUMA {
+        return None;
+    }
+    let (x0, y0, x1, y1) = crop_bounds(image, pixel_bbox)?;
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    let mut mask = vec![false; width * height];
+    let mut ink_area = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
+            if is_light_ink(pixel, fill_luma) {
+                mask[y * width + x] = true;
+                ink_area += 1;
+            }
+        }
+    }
+    if ink_area < MIN_INK_AREA {
+        return None;
+    }
+    let e1 = if ink_area >= BOLD_MIN_AREA {
+        Some(erosion_count(&mask, width, height) as f64 / ink_area as f64)
+    } else {
+        None
+    };
+    Some(CropStats {
+        bounds: (x0, y0, x1, y1),
+        width,
+        height,
+        mask,
+        ink_area,
+        e1,
+        inverted: true,
+        background_luma: fill_luma,
+    })
+}
+
+/// Estimate style of an OCR line whose cell has a known fill colour.
+///
+/// Medium-dark fills (for example `#4472C4`/`#64748B`) are below the automatic
+/// interior dark-panel threshold but still carry light header text; seeding
+/// polarity with the fill luma extracts white/light colour and bold/italic.
+/// Light fills and crops without light strokes fall back to
+/// [`estimate_line_style`].
+pub(crate) fn estimate_line_style_on_fill(
+    image: &RgbImage,
+    pixel_bbox: BBox,
+    map: &RectMap,
+    fill: &str,
+) -> LineStyle {
+    let stats = parse_hex_rgb(fill)
+        .map(|rgb| pixel_luma(&image::Rgb(rgb)))
+        .and_then(|fill_luma| measure_crop_on_fill(image, pixel_bbox, fill_luma))
+        .or_else(|| measure_crop(image, pixel_bbox));
+    build_line_style(image, pixel_bbox, map, stats, BOLD_THRESHOLD)
+}
+
 /// Estimate bold/italic/colour/font size of one OCR line from its image crop.
 ///
 /// `pixel_bbox` is in pixels of the OCR input image; `font_size` converts the
@@ -960,6 +1037,35 @@ mod tests {
         assert!(!style.italic);
         assert_eq!(style.color, "#000000");
         assert_eq!(style.font_size, 10.0);
+    }
+
+    #[test]
+    fn fill_seeded_style_reads_light_bold_text_on_medium_fill() {
+        let mut image = RgbImage::from_pixel(180, 90, Rgb([68, 114, 196]));
+        for x in [20u32, 34, 48] {
+            for y in 20..52 {
+                for px in x..x + 6 {
+                    image.put_pixel(px, y, Rgb([255, 255, 255]));
+                }
+            }
+        }
+        let map = RectMap {
+            sx: 1.0,
+            sy: 1.0,
+            ox: 0.0,
+            oy: 0.0,
+        };
+        let style = estimate_line_style_on_fill(&image, [20.0, 20.0, 54.0, 52.0], &map, "#4472C4");
+        assert_eq!(style.color, "#FFFFFF");
+        assert!(style.bold);
+        // Without the fill seed the automatic dark-panel threshold is not
+        // reached, so the fill itself is read as dark ink.
+        let automatic = estimate_line_style(&image, [20.0, 20.0, 54.0, 52.0], &map);
+        assert_ne!(automatic.color, "#FFFFFF");
+        // A light fill must keep normal dark-ink estimation.
+        let light = RgbImage::from_pixel(60, 40, Rgb([255, 255, 255]));
+        let style = estimate_line_style_on_fill(&light, [10.0, 10.0, 40.0, 28.0], &map, "#DBEAFE");
+        assert_eq!(style.color, "#000000");
     }
 
     #[test]

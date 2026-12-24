@@ -14,7 +14,8 @@ use image::{Rgb, RgbImage};
 use unidoc_model::{BBox, Block, BlockKind, Table, TableCell, TextRun};
 
 use crate::ocr_layout::{
-    estimate_line_style, line_rotation, LineStyle, OcrLayoutContext, OcrLineInput, RectMap,
+    estimate_line_style, estimate_line_style_on_fill, line_rotation, LineStyle, OcrLayoutContext,
+    OcrLineInput, RectMap, FILL_POLARITY_MAX_LUMA,
 };
 
 /// Luma below which a pixel counts as dark ink.
@@ -48,25 +49,29 @@ const PAD_MAX: f64 = 12.0;
 /// Default border width in PDF points.
 const DEFAULT_BORDER_WIDTH: f64 = 0.75;
 const FONT_NAME: &str = "Arial";
-/// RU/EN header vocabulary for first-row detection on rule grids.
+/// RU/EN header vocabulary. Plain tokens match whole words only (so "date"
+/// does not match "update" and "unit" does not match "United"); tokens with
+/// a trailing `*` are explicit stems matched as word prefixes; tokens with
+/// spaces, hyphens or symbols (`фи участ`, `кол-во`, `№`) match as phrases.
 const HEADER_TOKENS: &[&str] = &[
     "фи участ",
-    "образовательн",
-    "руководител",
+    "образовательн*",
+    "руководител*",
     "место",
     "№",
-    "наименован",
-    "количеств",
+    "наименован*",
+    "количеств*",
     "кол-во",
     "сумма",
     "дата",
     "итого",
-    "примечан",
-    "подпис",
-    "должност",
-    "таблиц",
+    "примечан*",
+    "подпис*",
+    "должност*",
+    "таблиц*",
     "table",
     "name",
+    "names",
     "qty",
     "quantity",
     "amount",
@@ -76,6 +81,7 @@ const HEADER_TOKENS: &[&str] = &[
     "notes",
     "description",
     "value",
+    "values",
     // OCR borderless tables often have one- or two-word English/Russian
     // headers; these tokens also steer header centring and evidence checks.
     "region",
@@ -86,8 +92,11 @@ const HEADER_TOKENS: &[&str] = &[
     "email",
     "code",
     "item",
+    "items",
     "product",
+    "products",
     "price",
+    "prices",
     "cost",
     "status",
     "type",
@@ -98,10 +107,13 @@ const HEADER_TOKENS: &[&str] = &[
     "change",
     "revenue",
     "comment",
+    "comments",
     "result",
+    "results",
     "score",
     "unit",
-    "регион",
+    "units",
+    "регион*",
     "страна",
     "город",
     "адрес",
@@ -110,7 +122,7 @@ const HEADER_TOKENS: &[&str] = &[
     "товар",
     "продукт",
     "цена",
-    "стоимост",
+    "стоимост*",
     "статус",
     "тип",
     "вид",
@@ -118,16 +130,16 @@ const HEADER_TOKENS: &[&str] = &[
     "месяц",
     "период",
     "номер",
-    "показател",
-    "значени",
-    "изменени",
-    "выручк",
-    "прибыл",
-    "коммент",
+    "показател*",
+    "значени*",
+    "изменени*",
+    "выручк*",
+    "прибыл*",
+    "коммент*",
     "название",
     "фио",
-    "характеристик",
-    "единиц",
+    "характеристик*",
+    "единиц*",
 ];
 
 /// Maximum words in one OCR line of a borderless table cell.
@@ -149,8 +161,9 @@ const BORDERLESS_ALIGN_FACTOR: f64 = 0.35;
 const BORDERLESS_ALIGN_MIN: f64 = 3.0;
 const BORDERLESS_ALIGN_MAX: f64 = 12.0;
 /// A single-cell row within this vertical gap (factor of median line height)
-/// of a cell joins it as a wrapped continuation line.
-const BORDERLESS_CONTINUATION_GAP_FACTOR: f64 = 0.9;
+/// between two table rows joins the nearest cell as a wrapped continuation
+/// line (tighter than the old 0.9 window to keep notes/footnotes out).
+const BORDERLESS_CONTINUATION_GAP_FACTOR: f64 = 0.65;
 /// Adjacent full rows closer than this factor are wrapped lines of the same
 /// table row (all cells multi-line) rather than separate table rows.
 const BORDERLESS_ROW_MERGE_GAP_FACTOR: f64 = 0.3;
@@ -158,9 +171,11 @@ const BORDERLESS_ROW_MERGE_GAP_FACTOR: f64 = 0.3;
 const BORDERLESS_MAX_ROW_GAP_FACTOR: f64 = 5.0;
 /// Minimal interval overlap ratio for an OCR cell to belong to a column.
 const BORDERLESS_MATCH_RATIO: f64 = 0.5;
-/// Row background is reported as a cell fill below this median luma, or for
-/// visibly saturated fills up to a lighter luma.
-const BORDERLESS_FILL_MAX_LUMA: f64 = 170.0;
+/// Row background is reported as a cell fill below this median luma, aligned
+/// with the fill-seeded polarity limit in `ocr_layout`; visibly saturated
+/// light fills up to [`BORDERLESS_FILL_LIGHT_LUMA`] are preserved as colour
+/// but use normal dark-text polarity.
+const BORDERLESS_FILL_MAX_LUMA: f64 = FILL_POLARITY_MAX_LUMA;
 const BORDERLESS_FILL_CHROMA: f64 = 48.0;
 const BORDERLESS_FILL_LIGHT_LUMA: f64 = 235.0;
 
@@ -791,6 +806,7 @@ fn build_cell_content(
     items: &[usize],
     image: &RgbImage,
     ctx: &OcrLayoutContext<'_>,
+    fill: Option<&str>,
 ) -> CellContent {
     struct Piece {
         index: usize,
@@ -908,7 +924,12 @@ fn build_cell_content(
                     None => rotations.push((rotation, 1)),
                 }
             }
-            let mut style = estimate_line_style(image, bbox, &ctx.map);
+            let mut style = match fill {
+                Some(color) if !color.is_empty() => {
+                    estimate_line_style_on_fill(image, bbox, &ctx.map, color)
+                }
+                _ => estimate_line_style(image, bbox, &ctx.map),
+            };
             if is_vertical_rotation(rotation) {
                 if let Some(size) = rotated_font_size(bbox, &ctx.map) {
                     style.font_size = size;
@@ -975,16 +996,19 @@ struct CellEntry {
 }
 
 fn header_token_matches(lower_text: &str, token: &str) -> bool {
-    let short_alpha = token.chars().count() <= 3 && token.chars().all(char::is_alphabetic);
-    if short_alpha {
-        // Three-letter tokens such as "вид"/"код"/"qty" must be whole words:
-        // substring matching would hit words like "индивидуальный".
-        lower_text
+    if let Some(stem) = token.strip_suffix('*') {
+        return lower_text
             .split(|ch: char| !ch.is_alphanumeric())
-            .any(|word| word == token)
-    } else {
-        lower_text.contains(token)
+            .any(|word| !word.is_empty() && word.starts_with(stem));
     }
+    if token.chars().all(char::is_alphanumeric) {
+        // Plain words match whole words only: "date" must not match "update",
+        // "unit" must not match "United", "type" must not match "prototype".
+        return lower_text
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| word == token);
+    }
+    lower_text.contains(token)
 }
 
 fn header_vocabulary_hits(lower_text: &str) -> usize {
@@ -1003,23 +1027,12 @@ struct RawCell {
     items: Vec<usize>,
 }
 
-/// How strictly the first row must look like a header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeaderPolicy {
-    /// Ruling-line grids keep the established two-token requirement.
-    RuleGrid,
-    /// Borderless grids have short rows (often only two cells), so one RU/EN
-    /// header token (or a dark filled first row) marks a header.
-    Borderless,
-}
-
 struct AssembleInput<'a> {
     col_edges: &'a [f64],
     row_edges: &'a [f64],
     row_fills: &'a [Option<String>],
     border_color: &'a str,
     border_width: f64,
-    header_policy: HeaderPolicy,
     /// Column alignment inferred from OCR cell geometry for borderless
     /// tables; ruling-line grids derive it from cell gaps instead.
     column_align_hint: Option<&'a [String]>,
@@ -1038,7 +1051,6 @@ fn assemble_table(
         row_fills,
         border_color,
         border_width,
-        header_policy,
         column_align_hint,
         mut raw_cells,
     } = input;
@@ -1082,7 +1094,17 @@ fn assemble_table(
         let colspan = col_end - col;
         let is_full_span = colspan == n_cols;
 
-        let content = build_cell_content(lines, &cell.items, image, ctx);
+        let fill = row_fills
+            .get(row)
+            .and_then(Clone::clone)
+            .unwrap_or_default();
+        let content = build_cell_content(
+            lines,
+            &cell.items,
+            image,
+            ctx,
+            (!fill.is_empty()).then_some(fill.as_str()),
+        );
         let (raw_align, pad_left, pad_right, left_gap, right_gap) = if content.has_items {
             let left_gap = (content.min_x - cell_x0).max(0.0);
             let right_gap = (cell_x1 - content.max_x).max(0.0);
@@ -1126,10 +1148,6 @@ fn assemble_table(
         if !content.text.is_empty() {
             row_text[row][col] = content.text.clone();
         }
-        let fill = row_fills
-            .get(row)
-            .and_then(Clone::clone)
-            .unwrap_or_default();
         entries.push(CellEntry {
             row,
             col,
@@ -1165,11 +1183,7 @@ fn assemble_table(
     if !row_text.is_empty() {
         let first = row_text[0].join(" ").to_lowercase();
         let hits = header_vocabulary_hits(&first);
-        let hits_needed = match header_policy {
-            HeaderPolicy::RuleGrid => 2,
-            HeaderPolicy::Borderless => 1,
-        };
-        if hits >= hits_needed
+        if hits >= 2
             || first.contains('№')
             || first.starts_with("таблица")
             || first.starts_with("table")
@@ -1427,7 +1441,6 @@ fn build_table(
             row_fills: &grid.row_fills,
             border_color: &grid.border_color,
             border_width,
-            header_policy: HeaderPolicy::RuleGrid,
             column_align_hint: None,
             raw_cells,
         },
@@ -1483,6 +1496,33 @@ fn numeric_like(text: &str) -> bool {
     has_digit
 }
 
+/// Strong numeric evidence for borderless evidence: decimal/grouping
+/// separators between digits, currency/percent marks or a unit suffix.
+/// Plain integers (TOC page numbers, years, checklists) do not qualify.
+fn strong_numeric_like(text: &str) -> bool {
+    if !numeric_like(text) {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '%' | '$' | '€' | '£' | '¥' | '₽'))
+    {
+        return true;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    for triple in chars.windows(3) {
+        if matches!(triple[1], '.' | ',' | ' ' | '\u{a0}')
+            && triple[0].is_ascii_digit()
+            && triple[2].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with('x') && lower.chars().any(|ch| ch.is_ascii_digit())
+}
+
 fn cell_text(lines: &[OcrLineInput], indices: &[usize]) -> String {
     indices
         .iter()
@@ -1530,6 +1570,9 @@ struct RunRow {
     cells: Vec<RunCell>,
     top: f64,
     bottom: f64,
+    /// Indices of the source `OcrVisualRow`s (candidate rows) merged into
+    /// this table row; used to bound continuation attachment to the run.
+    source_rows: Vec<usize>,
 }
 
 struct BorderlessRun {
@@ -1653,7 +1696,7 @@ fn matching_tracks(cell: &BorderlessCell, tracks: &[ColumnTrack]) -> Vec<usize> 
         .collect()
 }
 
-fn start_run(row: &OcrVisualRow) -> BorderlessRun {
+fn start_run(row: &OcrVisualRow, row_index: usize) -> BorderlessRun {
     let mut cells = Vec::with_capacity(row.cells.len());
     let mut tracks = Vec::with_capacity(row.cells.len());
     for (col, cell) in row.cells.iter().enumerate() {
@@ -1675,6 +1718,7 @@ fn start_run(row: &OcrVisualRow) -> BorderlessRun {
             cells,
             top: row.top,
             bottom: row.bottom,
+            source_rows: vec![row_index],
         }],
         tracks,
     }
@@ -1710,7 +1754,7 @@ fn match_by_overlap(
 /// ordered left-to-right mapping is accepted as a fallback: centred headers
 /// can be wider or shifted relative to right-aligned body cells while still
 /// occupying the same columns, and later alignment validation checks the body.
-fn extend_run(run: &mut BorderlessRun, row: &OcrVisualRow) -> bool {
+fn extend_run(run: &mut BorderlessRun, row: &OcrVisualRow, row_index: usize) -> bool {
     let assignments = match match_by_overlap(run, row) {
         Some(assignments) => assignments,
         None if row.cells.len() == run.tracks.len() => row
@@ -1742,6 +1786,7 @@ fn extend_run(run: &mut BorderlessRun, row: &OcrVisualRow) -> bool {
         cells,
         top: row.top,
         bottom: row.bottom,
+        source_rows: vec![row_index],
     });
     true
 }
@@ -1768,6 +1813,7 @@ fn merge_wrapped_rows(run: &mut BorderlessRun, median_h: f64) {
             cells: next_cells,
             top: next_top,
             bottom: next_bottom,
+            source_rows: next_source_rows,
         } = row;
         if let Some(last) = merged.last_mut() {
             let same_shape = last.cells.len() == next_cells.len()
@@ -1787,6 +1833,7 @@ fn merge_wrapped_rows(run: &mut BorderlessRun, median_h: f64) {
                 }
                 last.top = last.top.min(next_top);
                 last.bottom = last.bottom.max(next_bottom);
+                last.source_rows.extend(next_source_rows);
                 continue;
             }
         }
@@ -1794,24 +1841,53 @@ fn merge_wrapped_rows(run: &mut BorderlessRun, median_h: f64) {
             cells: next_cells,
             top: next_top,
             bottom: next_bottom,
+            source_rows: next_source_rows,
         });
     }
     run.rows = merged;
 }
 
-/// Attach single-cell OCR rows stacked just above or below a cell as wrapped
-/// continuation lines of that cell (multi-line cells).
+/// Attach single-cell OCR rows **strictly between the run's own table rows**
+/// as wrapped continuation lines of the nearest cell in their column.
+///
+/// A continuation row must be visually adjacent (previous/next row in the
+/// page's row list) to a run row or an already attached continuation row, and
+/// within the tighter [`BORDERLESS_CONTINUATION_GAP_FACTOR`] gap. Rows outside
+/// the run's bounds (for example a short footnote directly below the last
+/// table row) are never attached. If any intervening row cannot be attached,
+/// the run is rejected so no unconsumed row is left inside the table bbox.
 fn attach_continuations(
     run: &mut BorderlessRun,
     all_rows: &[OcrVisualRow],
     lines: &[OcrLineInput],
     consumed: &[bool],
     median_h: f64,
-) {
+) -> bool {
+    let run_indices: HashSet<usize> = run
+        .rows
+        .iter()
+        .flat_map(|row| row.source_rows.iter().copied())
+        .collect();
+    let Some(&first_run_row) = run_indices.iter().min() else {
+        return true;
+    };
+    let Some(&last_run_row) = run_indices.iter().max() else {
+        return true;
+    };
+    if first_run_row >= last_run_row {
+        return true;
+    }
     let max_gap = BORDERLESS_CONTINUATION_GAP_FACTOR * median_h;
-    for row in all_rows {
-        if row.cells.len() != 1 {
+    let mut attached_rows: HashSet<usize> = run_indices.clone();
+    for row_index in (first_run_row + 1)..last_run_row {
+        if run_indices.contains(&row_index) {
             continue;
+        }
+        let Some(row) = all_rows.get(row_index) else {
+            return false;
+        };
+        if row.cells.len() != 1 {
+            return false;
         }
         let cell = &row.cells[0];
         if cell
@@ -1819,19 +1895,24 @@ fn attach_continuations(
             .iter()
             .any(|&index| consumed.get(index).copied().unwrap_or(false))
         {
-            continue;
+            return false;
         }
         if !short_cell_text(&cell_text(lines, &cell.lines)) {
-            continue;
+            return false;
+        }
+        let adjacent = (row_index > 0 && attached_rows.contains(&(row_index - 1)))
+            || attached_rows.contains(&(row_index + 1));
+        if !adjacent {
+            return false;
         }
         let matches = matching_tracks(cell, &run.tracks);
         if matches.len() != 1 {
-            continue;
+            return false;
         }
         let track = matches[0];
         let mut best: Option<(usize, usize, f64)> = None;
-        for (row_index, run_row) in run.rows.iter().enumerate() {
-            for (cell_index, run_cell) in run_row.cells.iter().enumerate() {
+        for (target_row, run_row) in run.rows.iter().enumerate() {
+            for (target_cell, run_cell) in run_row.cells.iter().enumerate() {
                 if run_cell.col_start != track || run_cell.col_end != track + 1 {
                     continue;
                 }
@@ -1842,22 +1923,25 @@ fn attach_continuations(
                     continue;
                 }
                 if best.is_none_or(|(_, _, best_gap)| gap < best_gap) {
-                    best = Some((row_index, cell_index, gap));
+                    best = Some((target_row, target_cell, gap));
                 }
             }
         }
-        if let Some((row_index, cell_index, _)) = best {
-            let run_row = &mut run.rows[row_index];
-            let target = &mut run_row.cells[cell_index];
-            target.lines.extend(cell.lines.iter().copied());
-            target.x0 = target.x0.min(cell.x0);
-            target.x1 = target.x1.max(cell.x1);
-            target.top = target.top.min(cell.top);
-            target.bottom = target.bottom.max(cell.bottom);
-            run_row.top = run_row.top.min(row.top);
-            run_row.bottom = run_row.bottom.max(row.bottom);
-        }
+        let Some((target_row, target_cell, _)) = best else {
+            return false;
+        };
+        let run_row = &mut run.rows[target_row];
+        let target = &mut run_row.cells[target_cell];
+        target.lines.extend(cell.lines.iter().copied());
+        target.x0 = target.x0.min(cell.x0);
+        target.x1 = target.x1.max(cell.x1);
+        target.top = target.top.min(cell.top);
+        target.bottom = target.bottom.max(cell.bottom);
+        run_row.top = run_row.top.min(row.top);
+        run_row.bottom = run_row.bottom.max(row.bottom);
+        attached_rows.insert(row_index);
     }
+    true
 }
 
 /// Median RGB of the region and a `#RRGGBB` fill when it is visibly darker or
@@ -1918,9 +2002,13 @@ fn row_background_fill(image: &RgbImage, row: &RunRow, median_h: f64) -> Option<
             continue;
         }
         cell_count += 1;
-        if let Some(color) =
-            background_fill(image, cell.x0 - pad, row.top, cell.x1 + pad, row.bottom)
-        {
+        if let Some(color) = background_fill(
+            image,
+            cell.x0 - pad,
+            row.top - pad,
+            cell.x1 + pad,
+            row.bottom + pad,
+        ) {
             *counts.entry(color).or_insert(0) += 1;
         }
     }
@@ -2022,7 +2110,9 @@ fn finalize_borderless_run(
     if n_cols < 2 {
         return None;
     }
-    attach_continuations(&mut run, all_rows, lines, consumed, median_h);
+    if !attach_continuations(&mut run, all_rows, lines, consumed, median_h) {
+        return None;
+    }
     let n_rows = run.rows.len();
     if n_rows < 2 {
         return None;
@@ -2080,12 +2170,13 @@ fn finalize_borderless_run(
         .collect::<Vec<_>>()
         .join(" ");
     let first_lower = first_text.to_lowercase();
-    let header_vocab = header_vocabulary_hits(&first_lower) >= 1
+    let header_hits = header_vocabulary_hits(&first_lower);
+    let dark_header = row_fills[0].is_some();
+    let header = dark_header
+        || header_hits >= 2
         || first_lower.contains('№')
         || first_lower.starts_with("таблица")
         || first_lower.starts_with("table");
-    let dark_header = row_fills[0].is_some();
-    let header = header_vocab || dark_header;
 
     // Column alignment from body-row cell edges (exclude a centred header).
     let align_tolerance =
@@ -2141,9 +2232,11 @@ fn finalize_borderless_run(
         }
     }
 
-    // Short text average and strong evidence: numeric/date column, RU/EN
-    // header vocabulary or a dark filled header. This rejects two-column
-    // prose, paragraphs and plain short-word alignments.
+    // Short text average and strong evidence: at least two RU/EN header words
+    // (whole-word/explicit-stem matches), a dark filled header, or at least
+    // two strong numeric columns over three-plus rows. This rejects two-column
+    // prose, TOC title+page-number rows, year/event lists and plain-word
+    // alignments; a single plain-integer number column is not enough.
     let mut total_words = 0usize;
     let mut line_count = 0usize;
     for row in &run.rows {
@@ -2165,25 +2258,30 @@ fn finalize_borderless_run(
     if avg_words > BORDERLESS_MAX_AVG_WORDS {
         return None;
     }
-    let numeric_needed = ((n_rows as f64 * 0.6).ceil() as usize).max(2);
-    let mut numeric_column = false;
+    let mut strong_numeric_columns = 0usize;
     for col in 0..n_cols {
-        let mut numeric = 0usize;
+        let mut count = 0usize;
+        let mut strong = 0usize;
         for row in &run.rows {
             for cell in &row.cells {
                 if cell.col_start == col && cell.col_end == col + 1 {
                     let text = cell_text(lines, &cell.lines);
-                    if numeric_like(&text) {
-                        numeric += 1;
+                    if !text.trim().is_empty() {
+                        count += 1;
+                        if strong_numeric_like(&text) {
+                            strong += 1;
+                        }
                     }
                 }
             }
         }
-        if numeric >= numeric_needed {
-            numeric_column = true;
+        if count >= 2 && strong * 5 >= count * 3 {
+            strong_numeric_columns += 1;
         }
     }
-    if !(numeric_column || header_vocab || dark_header) {
+    let header_evidence = dark_header || header_hits >= 2;
+    let numeric_evidence = strong_numeric_columns >= 2 && n_rows >= 3;
+    if !(header_evidence || numeric_evidence) {
         return None;
     }
 
@@ -2265,7 +2363,6 @@ fn finalize_borderless_run(
             row_fills: &row_fills,
             border_color: "",
             border_width: 0.0,
-            header_policy: HeaderPolicy::Borderless,
             column_align_hint: Some(&column_align),
             raw_cells,
         },
@@ -2301,7 +2398,7 @@ fn detect_borderless_tables(
     let mut start = 0usize;
     while start < candidates.len() {
         let first = candidates[start];
-        let mut run = start_run(&rows[first]);
+        let mut run = start_run(&rows[first], first);
         let mut end = start;
         while end + 1 < candidates.len() {
             let previous = candidates[end];
@@ -2312,7 +2409,7 @@ fn detect_borderless_tables(
             if rows[next].top - rows[previous].bottom > BORDERLESS_MAX_ROW_GAP_FACTOR * median_h {
                 break;
             }
-            if !extend_run(&mut run, &rows[next]) {
+            if !extend_run(&mut run, &rows[next], next) {
                 break;
             }
             end += 1;

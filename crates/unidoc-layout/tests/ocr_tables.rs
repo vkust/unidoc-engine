@@ -659,6 +659,162 @@ fn borderless_table_detects_ru_header_vocabulary() {
 }
 
 #[test]
+fn borderless_ignores_adjacent_short_single_cell_notes() {
+    // Short single-cell notes directly above and below the table (12 px gap,
+    // inside the old 0.9 * line-height continuation window and matching
+    // column 0) must stay outside the table and unconsumed.
+    let img = RgbImage::from_pixel(640, 320, Rgb([255, 255, 255]));
+    let lines = vec![
+        line("Note", [40.0, 4.0, 84.0, 22.0]),
+        line("Name", [40.0, 30.0, 82.0, 48.0]),
+        line("Qty", [260.0, 30.0, 288.0, 48.0]),
+        line("North", [40.0, 100.0, 92.0, 118.0]),
+        line("42", [274.0, 100.0, 288.0, 118.0]),
+        line("South", [40.0, 170.0, 94.0, 188.0]),
+        line("7", [281.0, 170.0, 288.0, 188.0]),
+        line("Notes", [40.0, 200.0, 88.0, 218.0]),
+    ];
+    let ctx = blank_ctx(&img);
+    let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(
+        used,
+        vec![1, 2, 3, 4, 5, 6],
+        "adjacent note lines must not be consumed"
+    );
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.rows.len(), 3, "rows={:?}", t.rows);
+    assert_eq!(t.rows[2], vec!["South", "7"]);
+    assert!(t
+        .cells
+        .iter()
+        .flatten()
+        .flatten()
+        .all(|cell| !cell.text.contains("Note")));
+    assert!(!tables[0].ocr_line);
+}
+
+#[test]
+fn borderless_rejects_toc_year_lists_and_header_substring_words() {
+    let img = RgbImage::from_pixel(700, 520, Rgb([255, 255, 255]));
+    let ctx = blank_ctx(&img);
+
+    // Table-of-contents style rows: short title + right-aligned plain page
+    // numbers. No header vocabulary and only plain-integer numeric values.
+    let mut toc = Vec::new();
+    for (index, (title, page)) in [
+        ("Introduction", "1"),
+        ("Methods", "12"),
+        ("Results", "27"),
+        ("Discussion", "45"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let y = 30.0 + index as f64 * 35.0;
+        toc.push(line(title, [40.0, y, 200.0, y + 18.0]));
+        toc.push(line(page, [290.0, y, 320.0, y + 18.0]));
+    }
+    let (tables, used) = detect_raster_tables(&img, &toc, &ctx);
+    assert!(tables.is_empty(), "TOC-like rows: {tables:?}");
+    assert!(used.is_empty());
+
+    // Year/event list with a single recognized header word ("Year") and plain
+    // integer years.
+    let mut years = vec![
+        line("Year", [40.0, 30.0, 82.0, 48.0]),
+        line("Event", [260.0, 30.0, 308.0, 48.0]),
+    ];
+    for (index, (year, event)) in [
+        ("2020", "Conference"),
+        ("2021", "Workshop"),
+        ("2022", "Summit"),
+        ("2023", "Forum"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let y = 90.0 + index as f64 * 35.0;
+        years.push(line(year, [40.0, y, 84.0, y + 18.0]));
+        years.push(line(event, [260.0, y, 330.0, y + 18.0]));
+    }
+    let (tables, used) = detect_raster_tables(&img, &years, &ctx);
+    assert!(tables.is_empty(), "year/event list: {tables:?}");
+    assert!(used.is_empty());
+
+    // Header words that merely contain header tokens as substrings
+    // ("Update" -> date, "United" -> unit) must not satisfy the header
+    // vocabulary with exact whole-word matching, and "42"/"7" are plain
+    // integers rather than strong numeric evidence.
+    let substrings = vec![
+        line("Update", [40.0, 30.0, 96.0, 48.0]),
+        line("United", [260.0, 30.0, 308.0, 48.0]),
+        line("North", [40.0, 100.0, 92.0, 118.0]),
+        line("42", [288.0, 100.0, 308.0, 118.0]),
+        line("South", [40.0, 170.0, 90.0, 188.0]),
+        line("7", [292.0, 170.0, 308.0, 188.0]),
+    ];
+    let (tables, used) = detect_raster_tables(&img, &substrings, &ctx);
+    assert!(tables.is_empty(), "header substring words: {tables:?}");
+    assert!(used.is_empty());
+}
+
+#[test]
+fn borderless_medium_fill_seeds_light_text_polarity() {
+    for (fill, fill_hex) in [
+        ([68u8, 114, 196], "#4472C4"),
+        ([100u8, 116, 139], "#64748B"),
+    ] {
+        let mut img = RgbImage::from_pixel(640, 240, Rgb([255, 255, 255]));
+        fill_rect(&mut img, 30, 20, 610, 72, fill);
+        // Bold-like white glyph bars (3 strokes per header cell, 6x24 px).
+        for x in [70u32, 270, 490] {
+            for offset in [0u32, 14, 28] {
+                fill_rect(
+                    &mut img,
+                    x + offset,
+                    32,
+                    x + offset + 6,
+                    56,
+                    [255, 255, 255],
+                );
+            }
+        }
+        let lines = vec![
+            line("Region", [70.0, 32.0, 104.0, 56.0]),
+            line("Revenue", [270.0, 32.0, 304.0, 56.0]),
+            line("Change", [490.0, 32.0, 524.0, 56.0]),
+            line("North", [70.0, 100.0, 110.0, 118.0]),
+            line("42", [288.0, 100.0, 304.0, 118.0]),
+            line("+1", [504.0, 100.0, 524.0, 118.0]),
+            line("South", [70.0, 160.0, 110.0, 178.0]),
+            line("7", [297.0, 160.0, 304.0, 178.0]),
+            line("+2", [504.0, 160.0, 524.0, 178.0]),
+        ];
+        let ctx = blank_ctx(&img);
+        let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+        assert_eq!(tables.len(), 1, "fill {fill_hex}: tables={tables:?}");
+        assert_eq!(used.len(), lines.len(), "fill {fill_hex}");
+        let t = tables[0].table.as_ref().unwrap();
+        for (col, slot) in t.cells[0].iter().enumerate() {
+            let cell = slot.as_ref().unwrap();
+            assert_eq!(cell.fill, fill_hex, "header fill col {col}");
+            assert_eq!(cell.color, "#FFFFFF", "header color col {col}");
+            assert!(cell.bold, "header bold col {col}");
+            assert_eq!(cell.align, "center", "header align col {col}");
+            assert_eq!(cell.runs[0].color, "#FFFFFF", "run color col {col}");
+            assert!(cell.runs[0].bold, "run bold col {col}");
+        }
+        let body = t.cells[1][0].as_ref().unwrap();
+        assert_eq!(body.text, "North");
+        assert_eq!(body.color, "#000000");
+        assert!(body.fill.is_empty());
+        assert!(!body.bold);
+        assert!(!tables[0].ocr_line);
+    }
+}
+
+#[test]
 fn borderless_two_row_table_requires_strong_header_or_fill_evidence() {
     let img = RgbImage::from_pixel(500, 180, Rgb([255, 255, 255]));
     let ctx = blank_ctx(&img);
