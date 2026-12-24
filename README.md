@@ -16,24 +16,82 @@ PPTX / Markdown.
 репозитории: [docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md)
 (в zip-пакет не входит, см. «Упаковка»). Текущая версия — `0.2.0`.
 
+## Phase 2 (v0.2.0)
+
+Итог Phase 2 (2026-12-24): качество OCR на сложных сканах и таблицах/формах
+доведено до целевых гейтов PdfToAll без ослабления гейтов Phase 1.
+
+- **OCR-предобработка** (`unidoc-ocr/preprocess.rs`): оценка наклона,
+  выравнивание фона/теней, шумоподавление и апскейл с обратимой картой
+  координат (bbox/quad возвращаются в пикселях исходного изображения);
+  предобработка адаптивная — чистые сканы не деградируют (clean UDHR
+  0.9927/0.9875).
+- **Тайлинг детектора** и **компактный fallback-распознаватель** `rec_en`
+  (`en_PP-OCRv5_rec_mobile`, Apache-2.0, `role: fallback`, input height 68):
+  включаются только на проблемных страницах/строках с низкой уверенностью;
+  рукописный Gettysburg Address поднят с 0.4685/0.4336 до **0.5848/0.5363**.
+- **Таблицы и формы**: секции бланков с несколькими сетками, вложенные/смежные
+  рамки, частичные/открытые границы, тонкие/белые заливки, безлинейные
+  таблицы, тёмные шапки с белым текстом и OCR-таблицы. На публичном корпусе
+  `unidoc` находит **8 таблиц против 10 у native** (recall 0.80; ложных
+  таблиц на UDHR/arXiv нет) — 0.80 является структурным максимумом при
+  запрете ложных таблиц (5 из 10 «таблиц» native — панели рисунка BERT).
+- **Инженерный долг**: общие типы вынесены в `unidoc-types` (layout больше не
+  зависит от PDFium/ORT), `#![forbid(unsafe_code)]` во всех крейтах, CI
+  проверяет SHA-256 ONNX Runtime до распаковки, `cargo test --locked`,
+  потоковая JSON-сериализация CLI, `scripts/verify_package.py` и
+  release-workflow.
+
+Итоговые гейты (release exe, Windows 11 CPU-only, ONNX Runtime 1.31.0):
+
+| Гейт | Результат | Порог |
+| --- | --- | --- |
+| dirty UDHR (en/ru/fr/es) avg OCR F1 / order | **0.9698 / 0.8847** PASS | ≥ 0.85 / 0.85 |
+| camera UDHR avg OCR F1 / order | **0.9617 / 0.9147** PASS | ≥ 0.85 / 0.85 |
+| handwriting Gettysburg F1 / order | **0.5848 / 0.5363** PASS | ≥ 0.55 / 0.50 |
+| таблицы public (4 стр.) unidoc/native, recall, FP | **8/10, 0.8000, 0** PASS | ≥ 0.80, 0 FP |
+| clean OCR UDHR avg F1 / order | **0.9927 / 0.9875** PASS | ≥ 0.95 (держать ≥ 0.99) |
+| synthetic 7/7 avg text F1 / order, table recall, cell acc | **0.9947 / 0.9947, 1.000, 0.9875** | ≥ 0.994, recall 1.0, cell ≥ 0.98 |
+| `unidoc_gate.py` (quarterly, arXiv ResNet/BERT, arctic 76 стр.) | **4/4 PASS** (1.0/1.0; 0.9931/0.9816; 0.9840/0.9744; 0.9984/0.9981, 3 табл.) | без ослабления Phase 1 |
+| zip-пакет | **18 файлов, ~41.2 MiB** (≈43.2 МБ) ≤ 100 MiB | ≤ 100 MiB |
+| RAM: arctic 76 стр. / A4 200 dpi скан | **~35 МБ / 283 МБ** пик | arctic без регрессии, скан ≤ 500 МБ |
+| холодный старт цифрового PDF | **~0.14 с** (142 мс на распакованном пакете) | ≤ 300 мс |
+
+Точные цифры, методика и известные ограничения — в [docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md).
+
 ## Структура
 
 - `crates/unidoc-model` — serde-контракт `pdftoall-document/1`;
+- `crates/unidoc-types` — общие типы извлечения (`PdfChar`, `GraphicPrimitive`,
+  `GraphicKind`, `ExtractedImage`), выделенные из `unidoc-pdf` в Phase 2 Task 7;
+  `unidoc-layout` не зависит от PDFium/ORT;
 - `crates/unidoc-pdf` — обёртка PDFium (`pdfium-render` + `pdfium-bundled`):
   текст, глифы/боксы, изображения, векторная графика (включая Form XObject),
   рендер страницы/региона, кэширование `pdfium.dll` рядом с exe;
 - `crates/unidoc-ocr` — детектор/распознаватель PP-OCRv5 на ONNX Runtime (`ort`
-  с `load-dynamic`), выбор кириллической/латинской модели по боксу;
+  с `load-dynamic`), выбор кириллической/латинской модели по боксу,
+  адаптивная предобработка (наклон/тени/шум/апскейл) с обратимой картой
+  координат, тайлинг детектора и компактный fallback `rec_en` для
+  низкоуверенных не-кириллических строк;
 - `crates/unidoc-layout` — строки/раны, абзацы/заголовки/списки, колонки
   (поиск межколоночных «долин» и порядок чтения), векторные таблицы с
-  объединениями/заливками, OCR-раскладка;
+  объединениями/заливками/частичными границами и секциями форм, безлинейные
+  таблицы, OCR-раскладка с тёмными шапками/белым текстом;
 - `crates/unidoc-engine` — пайплайн страницы (цифровая/скан), OCR, фоновый
   векторный слой, отдельные изображения (EXIF, TIFF/GIF, прозрачность);
-- `crates/unidoc-cli` — бинарник `unidoc-engine` (`parse`, `--version`);
+- `crates/unidoc-cli` — бинарник `unidoc-engine` (`parse`, `--version`), потоковый
+  вывод JSON (`serde_json::to_writer` + `BufWriter`);
 - `scripts/fetch_models.py` — загрузка и SHA-256-проверка OCR-моделей;
-- `scripts/package.ps1` — сборка release-бинарника и zip-пакета с моделями и DLL;
+- `scripts/package.ps1` — сборка release-бинарника и zip-пакета с моделями и DLL
+  (строгая SemVer-версия, проверка манифеста/PDFium/лицензий/ссылок, лимит
+  100 MiB);
+- `scripts/verify_package.py` — независимая проверка архива через Python
+  `zipfile` (18 записей, модели, лицензии, ссылки, `.sha256`);
+- `.github/workflows/ci.yml`, `.github/workflows/release.yml` — CI (fmt, clippy
+  `--locked`, тесты `--locked`, cargo-deny, проверка SHA-256 ONNX Runtime) и
+  release-сборка/публикация по тегу `v*`;
 - `models/manifest.json`, `models/README.md` — метаданные моделей (сами
-  `models/*.onnx` и словари в git не входят).
+  `models/*.onnx` и словари в git не входят: 8 файлов, 29 694 871 Б).
 
 ## Сборка и проверки
 
@@ -50,7 +108,13 @@ cd C:\Users\vkust\Yandex.Disk\projects\unidoc-engine
 & $cargo test --workspace --locked
 & $cargo deny check licenses bans advisories
 & $cargo build --release --locked -p unidoc-cli
+python scripts\check_version.py
+powershell -File scripts\check_layout_deps.ps1
 ```
+
+Финальная проверка Phase 2 (2026-12-24): `cargo fmt`/`clippy` — чисто,
+`cargo test --workspace --locked` — **256 passed, 0 failed**, `cargo deny` —
+`advisories ok, bans ok, licenses ok`, `check_layout_deps.ps1` — `ok`.
 
 Для тестов и OCR-рантайма нужен ONNX Runtime 1.31.0. Крейт `ort` собран с
 `load-dynamic`, поэтому DLL подгружается лениво: либо положите
@@ -91,15 +155,23 @@ $env:PATH = "$ort;$env:PATH"
   отдельный job с правом `contents: write` публикует GitHub Release с обоими
   файлами через `gh release create`.
 - URL релизного ассета:
-  `https://github.com/vkust/unidoc-engine/releases/download/v<ver>/unidoc-engine-<ver>-windows-x64.zip`
-  и `.zip.sha256`. PdfToAll-установщик (Task 9/11) закрепляет этот URL и
-  SHA-256 из `.sha256`; локальная GNU-сборка отличается по байтам и SHA-256 от
-  CI MSVC-сборки, поэтому пиновать нужно только артефакт релиза.
+  `https://github.com/vkust/unidoc-engine/releases/download/v0.2.0/unidoc-engine-0.2.0-windows-x64.zip`
+  и `.zip.sha256`. PdfToAll-установщик (`src/pdftoall/unidoc_pack.py`)
+  закрепляет этот URL и SHA-256 из `.zip.sha256`; локальная GNU-сборка
+  отличается по байтам и SHA-256 от CI MSVC-сборки, поэтому пиновать нужно
+  только артефакт релиза. На 2026-12-24 тег `v0.2.0` ещё не опубликован:
+  константа `UNIDOC_PACK_SHA256` в PdfToAll пуста (установка из UI/API
+  отказывает с понятной ошибкой до установки SHA из CI-ассета), а
+  `release.yml` — новый workflow, который впервые отработает end-to-end на
+  этом теге (локально проверены эквивалентные команды и `package.ps1`).
 
 ## Модели OCR
 
 Модели не коммитятся: в репозитории только `models/manifest.json` (размеры,
-SHA-256, лицензии) и `models/README.md`. Скачать и проверить:
+SHA-256, лицензии) и `models/README.md`. Сейчас в манифесте 8 файлов
+(29 694 871 Б): `det`, `cls`, `rec_cyrillic`, `rec_latin`, `rec_en`
+(fallback, `height: 68`), словари `cyrillic_dict`/`latin_dict`/`en_dict`.
+Скачать и проверить:
 
 ```powershell
 python scripts\fetch_models.py --out models
@@ -160,6 +232,44 @@ PDFium (`pdfium-bundled/bundled`) распаковалась в кэш. Найд
 `unidoc-engine.exe` работает без репозитория и без переменных окружения
 (модели и DLL лежат рядом).
 
+Финальная локальная GNU-сборка `0.2.0` (2026-12-24): **18 записей**, около
+**41.2 МиБ** (≈43,2 МБ), модели 29 694 871 Б (28.32 MiB); точный размер,
+SHA-256 архива и таблица содержимого — в
+[docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md)
+(в сам README точный размер/SHA не вшиваются: README входит в архив и менял
+бы его байты и хеш). Это артефакт локальной GNU-сборки; CI-релиз собирает
+MSVC-бинарник с другим SHA-256, и PdfToAll-установщик пинит только SHA из
+опубликованного `.zip.sha256` релиза `v0.2.0`.
+
+## Ограничения
+
+- Гейты Phase 2 пройдены: dirty 0.9698/0.8847, camera 0.9617/0.9147,
+  handwriting 0.5848/0.5363, таблицы 8/10 (recall 0.80) без ложных таблиц,
+  clean OCR 0.9927/0.9875, synthetic 0.9947/0.9947. Рукописный текст остаётся
+  самым слабым местом (F1 0.585): улучшение качества — только новыми
+  компактными весами в бюджете ≤100 MiB.
+- Таблицы: 0.80 — структурный максимум на публичном гейте (native находит 10
+  «таблиц», из них 5 — панели рисунка BERT, которые UniDoc не должен
+  превращать в таблицы; все 8 таблиц IRS W-9 найдены). Безлинейные таблицы
+  ищутся консервативно (явные колонки/строки, правый числовой столбец), проза
+  и две колонки не считаются таблицами; сложные/нестандартные формы могут не
+  распознаваться или дробиться.
+- OCR-модели: 4 первичных PP-OCRv5 (`det`, `cls`, `rec_cyrillic`, `rec_latin`)
+  + компактный fallback `rec_en` (68 px). Fallback включается только для
+  не-кириллических строк с уверенностью < 0.88 на нормализованном кропе и
+  заменяет результат, только если валиден; на чистовых сканах он не
+  срабатывает. Языки — кириллица/латиница; другие письменности не
+  поддерживаются.
+- Входные изображения: TIFF Group3/Fax3 и palette-indexed TIFF, экзотические
+  CMYK/YCbCr `tiff`-крейтом не поддерживаются (конвертируйте в Group4/RGB/
+  grayscale); изображения в JSON — base64 (`data_b64`), большие сканы дают
+  крупный JSON.
+- Только CPU (ONNX Runtime 1.31), офлайн после установки моделей; RAM: пик
+  ~35 МБ на 76-стр. цифровом arctic, ~283 МБ на A4 200 dpi скане (бюджет
+  500 МБ); холодный старт цифрового PDF ~142 мс (бюджет 300 мс).
+- `auto` в PdfToAll не изменён: `unidoc` включается только явно; движок
+  ставится отдельным UniDoc-пакетом (не engine pack).
+
 ## Использование
 
 ```powershell
@@ -189,13 +299,19 @@ grayscale.
 
 ## Интеграция с PdfToAll
 
-PdfToAll ищет бинарник через `UNIDOC_ENGINE_BIN` (или `unidoc-engine` в
-`PATH`/рядом с Python), каталог моделей — через `UNIDOC_MODELS_DIR`.
+PdfToAll ищет бинарник через `UNIDOC_ENGINE_BIN` (или установленный
+UniDoc-пакет `%LOCALAPPDATA%\PdfToAll\unidoc`, `PATH`, рядом с Python),
+каталог моделей — через `UNIDOC_MODELS_DIR` или `models/` рядом с exe.
 Включается явно: `-e unidoc` в CLI, `engine=unidoc` в API/заданиях или пункт
-`UniDoc` в десктоп-оболочке. `auto` пока выбирает только
+`UniDoc` в десктоп-оболочке. В Phase 2 пакет `0.2.0` ставится/удаляется из
+UI/API PdfToAll (`GET/POST/DELETE /unidoc-pack`, `%LOCALAPPDATA%\PdfToAll\unidoc`,
+проверка SHA-256/лимитов/zip-slip, атомарная замена); до публикации релиза
+`v0.2.0` константа `UNIDOC_PACK_SHA256` пуста и установка требует явного
+`PDFTOALL_UNIDOC_PACK_SHA256`. `auto` пока выбирает только
 `native`/`docling`/`marker`; движок не входит в engine pack. Подробности,
-переменные и ограничения Phase 1 — в
-[PdfToAll docs/unidoc.md](https://github.com/vkust/PdfToAll/blob/main/docs/unidoc.md).
+переменные, ограничения и memo о возможном включении в `auto` — в
+[PdfToAll docs/unidoc.md](https://github.com/vkust/PdfToAll/blob/main/docs/unidoc.md)
+и [решении по auto](https://github.com/vkust/PdfToAll/blob/main/docs/superpowers/specs/2026-12-24-unidoc-auto-decision.md).
 
 ## Лицензии
 
