@@ -289,6 +289,8 @@ fn raster_table_consumes_only_inside_lines() {
     let grids = detect_grids(&img);
     assert!(!grids.is_empty());
     let g = &grids[0];
+    assert_eq!(g.col_edges.len(), 5, "scanned table is 4 columns: {g:?}");
+    assert_eq!(g.row_edges.len(), 5, "scanned table is 4 rows: {g:?}");
     let inside = line(
         "Inside",
         [
@@ -302,4 +304,385 @@ fn raster_table_consumes_only_inside_lines() {
     let (tables, used) = detect_raster_tables(&img, &[outside, inside], &ctx);
     assert_eq!(tables.len(), 1);
     assert_eq!(used, vec![1]);
+}
+
+fn blank_ctx(img: &RgbImage) -> OcrLayoutContext<'_> {
+    OcrLayoutContext {
+        image: img,
+        page_width: img.width() as f64,
+        page_height: img.height() as f64,
+        map: RectMap {
+            sx: 1.0,
+            sy: 1.0,
+            ox: 0.0,
+            oy: 0.0,
+        },
+    }
+}
+
+#[test]
+fn borderless_table_detected_without_rules() {
+    // Plain white page (no ruling lines) with a 3x3 aligned OCR table:
+    // header row plus two body rows, left-aligned text and right-aligned
+    // numeric columns.
+    let img = RgbImage::from_pixel(640, 300, Rgb([255, 255, 255]));
+    let lines = vec![
+        line("Region", [40.0, 36.0, 106.0, 54.0]),
+        line("Revenue", [260.0, 36.0, 340.0, 54.0]),
+        line("Change", [470.0, 36.0, 544.0, 54.0]),
+        line("North", [40.0, 110.0, 100.0, 128.0]),
+        line("1,240", [275.0, 110.0, 340.0, 128.0]),
+        line("+12%", [489.0, 110.0, 544.0, 128.0]),
+        line("South", [40.0, 184.0, 100.0, 202.0]),
+        line("980", [295.0, 184.0, 340.0, 202.0]),
+        line("+4%", [504.0, 184.0, 544.0, 202.0]),
+    ];
+    let ctx = blank_ctx(&img);
+    assert!(detect_grids(&img).is_empty());
+    let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(used, (0..lines.len()).collect::<Vec<_>>());
+    assert!(!tables[0].ocr_line);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(
+        t.rows,
+        vec![
+            vec!["Region", "Revenue", "Change"],
+            vec!["North", "1,240", "+12%"],
+            vec!["South", "980", "+4%"],
+        ]
+    );
+    assert_eq!(t.col_edges.len(), 4);
+    assert_eq!(t.row_edges.len(), 4);
+    assert_eq!(t.cells.len(), 3);
+    assert!(t
+        .cells
+        .iter()
+        .all(|row| row.len() == 3 && row.iter().all(|slot| slot.as_ref().is_some())));
+    assert_eq!(t.border_color, "");
+    assert_eq!(t.border_width, 0.0);
+    for (col, slot) in t.cells[0].iter().enumerate() {
+        let header = slot.as_ref().unwrap();
+        assert_eq!(header.align, "center", "header col {col}");
+    }
+    assert_eq!(t.cells[1][0].as_ref().unwrap().align, "left");
+    assert_eq!(t.cells[1][1].as_ref().unwrap().align, "right");
+    assert_eq!(t.cells[1][2].as_ref().unwrap().align, "right");
+    assert_eq!(t.cells[2][1].as_ref().unwrap().align, "right");
+    // No dark header fill on a plain white page.
+    for row in &t.cells {
+        for cell in row.iter().flatten() {
+            assert!(cell.fill.is_empty(), "unexpected fill {cell:?}");
+        }
+    }
+}
+
+#[test]
+fn borderless_table_joins_multiline_and_spanning_cells() {
+    let img = RgbImage::from_pixel(640, 360, Rgb([255, 255, 255]));
+    let lines = vec![
+        // Row 0: header across three columns.
+        line("Item", [40.0, 30.0, 76.0, 48.0]),
+        line("Qty", [220.0, 30.0, 248.0, 48.0]),
+        line("Amount", [350.0, 30.0, 398.0, 48.0]),
+        // Row 1: first cell wraps ("North" / "America"), numeric columns right-aligned.
+        line("North", [40.0, 92.0, 90.0, 110.0]),
+        line("2", [232.0, 92.0, 242.0, 110.0]),
+        line("1,200", [344.0, 92.0, 398.0, 110.0]),
+        line("America", [40.0, 116.0, 100.0, 134.0]),
+        // Row 2: col 1 ("Qty") is empty in this row; only col 0 and col 2 have cells.
+        line("South", [40.0, 182.0, 95.0, 200.0]),
+        line("980", [358.0, 182.0, 398.0, 200.0]),
+        // Row 3: "Total" in col 0 and a wide cell spanning columns 1-2.
+        line("Total", [40.0, 252.0, 82.0, 270.0]),
+        line("Combined value", [220.0, 252.0, 398.0, 270.0]),
+    ];
+    let ctx = blank_ctx(&img);
+    let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(used, (0..lines.len()).collect::<Vec<_>>());
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.rows.len(), 4, "rows={:?}", t.rows);
+    assert_eq!(t.rows[0], vec!["Item", "Qty", "Amount"]);
+    assert_eq!(t.rows[1][0], "North\nAmerica");
+    assert_eq!(t.rows[1][1], "2");
+    assert_eq!(t.rows[1][2], "1,200");
+    assert_eq!(t.rows[2][0], "South");
+    assert_eq!(t.rows[2][1], "");
+    assert_eq!(t.rows[2][2], "980");
+    let empty = t.cells[2][1]
+        .as_ref()
+        .expect("empty col 1 cell is materialized");
+    assert_eq!(empty.text, "");
+    assert_eq!(empty.colspan, 1);
+    assert_eq!(t.rows[3][0], "Total");
+    assert_eq!(t.rows[3][1], "Combined value");
+    let span = t.cells[3][1].as_ref().unwrap();
+    assert_eq!(span.text, "Combined value");
+    assert_eq!(span.colspan, 2);
+    assert_eq!(span.rowspan, 1);
+    assert!(t.cells[3][2].is_none(), "colspan slot is a continuation");
+    assert_eq!(span.align, "center");
+    assert!(!tables[0].ocr_line);
+    // The wrapped cell carries the joined text and a newline run.
+    let wrapped = t.cells[1][0].as_ref().unwrap();
+    assert_eq!(wrapped.text, "North\nAmerica");
+    assert!(wrapped.runs.iter().any(|run| run.text == "\n"));
+    assert!(t
+        .cells
+        .iter()
+        .flatten()
+        .flatten()
+        .all(|cell| !cell.text.contains('\r')));
+}
+
+#[test]
+fn borderless_rejects_two_column_prose_paragraphs_and_udhr_lines() {
+    let img = RgbImage::from_pixel(900, 700, Rgb([255, 255, 255]));
+    let ctx = blank_ctx(&img);
+
+    // Two-column prose with long wrapped lines (6+ words each): rejected by
+    // the short-cell rule.
+    let long_left = [
+        "The committee reviewed the annual report",
+        "and approved the proposed budget for",
+        "the coming financial year after a",
+        "detailed discussion of every item",
+    ];
+    let long_right = [
+        "Members noted that revenue growth was",
+        "stronger than forecast in every region",
+        "while operating costs remained broadly",
+        "in line with the previous year plan",
+    ];
+    let mut long_prose = Vec::new();
+    for (index, (left, right)) in long_left.iter().zip(long_right.iter()).enumerate() {
+        let y = 40.0 + index as f64 * 30.0;
+        long_prose.push(line(left, [40.0, y, 280.0, y + 18.0]));
+        long_prose.push(line(right, [320.0, y, 560.0, y + 18.0]));
+    }
+    let (tables, used) = detect_raster_tables(&img, &long_prose, &ctx);
+    assert!(tables.is_empty(), "long two-column prose: {tables:?}");
+    assert!(used.is_empty());
+
+    // Two-column prose with short 4-word lines and no numeric/header/table
+    // evidence: rejected by the average-word and evidence checks.
+    let mut short_prose = Vec::new();
+    for index in 0..5 {
+        let y = 260.0 + index as f64 * 30.0;
+        short_prose.push(line("Left column words here", [40.0, y, 190.0, y + 18.0]));
+        short_prose.push(line("Right column words here", [330.0, y, 480.0, y + 18.0]));
+    }
+    let (tables, used) = detect_raster_tables(&img, &short_prose, &ctx);
+    assert!(tables.is_empty(), "short two-column prose: {tables:?}");
+    assert!(used.is_empty());
+
+    // UDHR-like single-column prose: one full-width cell per line, no table.
+    let mut udhr = Vec::new();
+    for index in 0..8 {
+        let y = 460.0 + index as f64 * 28.0;
+        udhr.push(line(
+            "All human beings are born free and equal in dignity and rights",
+            [40.0, y, 560.0, y + 18.0],
+        ));
+    }
+    let (tables, used) = detect_raster_tables(&img, &udhr, &ctx);
+    assert!(tables.is_empty(), "single-column prose: {tables:?}");
+    assert!(used.is_empty());
+
+    // Paragraph lines with a first-line indent: same rejection.
+    let mut paragraph = Vec::new();
+    for index in 0..5 {
+        let y = 40.0 + index as f64 * 28.0;
+        let x0 = if index == 0 { 70.0 } else { 40.0 };
+        paragraph.push(line(
+            "This paragraph has wrapped lines and an indented first line.",
+            [x0, y, 520.0, y + 18.0],
+        ));
+    }
+    let (tables, used) = detect_raster_tables(&img, &paragraph, &ctx);
+    assert!(tables.is_empty(), "indented paragraph: {tables:?}");
+    assert!(used.is_empty());
+}
+
+#[test]
+fn borderless_consumes_only_table_lines_next_to_prose() {
+    // A 3-column borderless table in the top half and a two-column prose
+    // block below it; only the table's lines are consumed.
+    let img = RgbImage::from_pixel(700, 420, Rgb([255, 255, 255]));
+    let mut lines = vec![
+        line("Name", [40.0, 30.0, 82.0, 48.0]),
+        line("Qty", [220.0, 30.0, 248.0, 48.0]),
+        line("Value", [390.0, 30.0, 434.0, 48.0]),
+        line("North", [40.0, 96.0, 90.0, 114.0]),
+        line("2", [232.0, 96.0, 242.0, 114.0]),
+        line("1,200", [386.0, 96.0, 434.0, 114.0]),
+        line("South", [40.0, 168.0, 92.0, 186.0]),
+        line("4", [232.0, 168.0, 242.0, 186.0]),
+        line("980", [398.0, 168.0, 434.0, 186.0]),
+    ];
+    let table_lines = lines.len();
+    for index in 0..4 {
+        let y = 260.0 + index as f64 * 28.0;
+        lines.push(line(
+            "The paragraph below the table is not part of it",
+            [40.0, y, 300.0, y + 18.0],
+        ));
+        lines.push(line(
+            "and must remain in the normal reading order",
+            [360.0, y, 600.0, y + 18.0],
+        ));
+    }
+    let ctx = blank_ctx(&img);
+    let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(used, (0..table_lines).collect::<Vec<_>>());
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.cells.len(), 3);
+    assert_eq!(t.cells[0].len(), 3);
+}
+
+fn fixture_lines(meta: &serde_json::Value) -> Vec<OcrLineInput> {
+    meta["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let b = entry["bbox"].as_array().unwrap();
+            let bbox = [
+                b[0].as_f64().unwrap(),
+                b[1].as_f64().unwrap(),
+                b[2].as_f64().unwrap(),
+                b[3].as_f64().unwrap(),
+            ];
+            line(entry["text"].as_str().unwrap(), bbox)
+        })
+        .collect()
+}
+
+#[test]
+fn borderless_table_dark_header_fixture_keeps_fill_white_text_and_multiline_cell() {
+    let img = image::open(fixture("images/borderless_table.png"))
+        .unwrap()
+        .to_rgb8();
+    let meta: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("images/borderless_table.json")).unwrap(),
+    )
+    .unwrap();
+    let lines = fixture_lines(&meta);
+    assert_eq!(lines.len(), 17);
+    // 200 dpi scan mapped onto a 72 dpi page.
+    let scale = 72.0 / 200.0;
+    let ctx = OcrLayoutContext {
+        image: &img,
+        page_width: img.width() as f64 * scale,
+        page_height: img.height() as f64 * scale,
+        map: RectMap {
+            sx: scale,
+            sy: scale,
+            ox: 0.0,
+            oy: 0.0,
+        },
+    };
+    let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(used, (0..lines.len()).collect::<Vec<_>>());
+    assert!(!tables[0].ocr_line);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.rows.len(), 4, "rows={:?}", t.rows);
+    assert_eq!(t.rows[0], vec!["Region", "Revenue", "Change", "Comment"]);
+    assert_eq!(
+        t.rows[1],
+        vec!["North America", "1,240", "+12%", "Record\nquarter"]
+    );
+    assert_eq!(t.rows[2], vec!["Europe", "980", "+4%", "Steady"]);
+    assert_eq!(
+        t.rows[3],
+        vec!["Asia Pacific", "1,510", "+18%", "Expanding"]
+    );
+    for (col, slot) in t.cells[0].iter().enumerate() {
+        let cell = slot
+            .as_ref()
+            .unwrap_or_else(|| panic!("header cell {col} missing"));
+        assert_eq!(cell.fill, "#1F2937", "header fill col {col}");
+        assert_eq!(cell.color, "#FFFFFF", "header color col {col}");
+        assert!(cell.bold, "header bold col {col}");
+        assert_eq!(cell.align, "center", "header align col {col}");
+        assert_eq!(cell.runs[0].color, "#FFFFFF", "header run col {col}");
+        assert!(cell.runs[0].bold, "header run bold col {col}");
+    }
+    let body = t.cells[1][0].as_ref().unwrap();
+    assert_eq!(body.text, "North America");
+    assert_eq!(body.color, "#000000");
+    assert!(body.fill.is_empty());
+    assert!(!body.bold);
+    assert_eq!(body.align, "left");
+    assert_eq!(body.runs[0].color, "#000000");
+    let amount = t.cells[1][1].as_ref().unwrap();
+    assert_eq!(amount.text, "1,240");
+    assert_eq!(amount.align, "right");
+    assert_eq!(amount.color, "#000000");
+    assert!(amount.fill.is_empty());
+    let wrapped = t.cells[1][3].as_ref().unwrap();
+    assert_eq!(wrapped.text, "Record\nquarter");
+    assert_eq!(wrapped.align, "left");
+    assert_eq!(wrapped.color, "#000000");
+    assert!(!wrapped.bold);
+    assert!(wrapped.fill.is_empty());
+    assert!(wrapped.runs.iter().any(|run| run.text == "\n"));
+    let last = t.cells[3][2].as_ref().unwrap();
+    assert_eq!(last.text, "+18%");
+    assert_eq!(last.align, "right");
+}
+
+#[test]
+fn borderless_table_detects_ru_header_vocabulary() {
+    let img = RgbImage::from_pixel(460, 180, Rgb([255, 255, 255]));
+    let ctx = blank_ctx(&img);
+    let lines = vec![
+        line("Наименование", [40.0, 30.0, 154.0, 48.0]),
+        line("Количество", [260.0, 30.0, 348.0, 48.0]),
+        line("Север", [40.0, 100.0, 92.0, 118.0]),
+        line("42", [318.0, 100.0, 348.0, 118.0]),
+    ];
+    let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(used.len(), 4);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(
+        t.rows,
+        vec![vec!["Наименование", "Количество"], vec!["Север", "42"]]
+    );
+    assert_eq!(t.cells[0][0].as_ref().unwrap().align, "center");
+    assert_eq!(t.cells[0][1].as_ref().unwrap().align, "center");
+    assert!(!tables[0].ocr_line);
+}
+
+#[test]
+fn borderless_two_row_table_requires_strong_header_or_fill_evidence() {
+    let img = RgbImage::from_pixel(500, 180, Rgb([255, 255, 255]));
+    let ctx = blank_ctx(&img);
+    // 2x2 with a recognized header ("Name"/"Qty") is accepted.
+    let header_key_value = vec![
+        line("Name", [40.0, 30.0, 82.0, 48.0]),
+        line("Qty", [260.0, 30.0, 288.0, 48.0]),
+        line("North", [40.0, 100.0, 92.0, 118.0]),
+        line("42", [274.0, 100.0, 288.0, 118.0]),
+    ];
+    let (tables, used) = detect_raster_tables(&img, &header_key_value, &ctx);
+    assert_eq!(tables.len(), 1, "tables={tables:?}");
+    assert_eq!(used.len(), 4);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.rows, vec![vec!["Name", "Qty"], vec!["North", "42"]]);
+    assert_eq!(t.cells[0][0].as_ref().unwrap().align, "center");
+    // 2x2 with plain non-header words and no numeric column: rejected.
+    let plain = vec![
+        line("Alpha", [40.0, 30.0, 88.0, 48.0]),
+        line("Beta", [260.0, 30.0, 296.0, 48.0]),
+        line("Gamma", [40.0, 100.0, 94.0, 118.0]),
+        line("Delta", [260.0, 100.0, 300.0, 118.0]),
+    ];
+    let (tables, used) = detect_raster_tables(&img, &plain, &ctx);
+    assert!(tables.is_empty(), "plain 2x2 words: {tables:?}");
+    assert!(used.is_empty());
 }

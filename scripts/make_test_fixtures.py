@@ -89,6 +89,75 @@ def make_styles_dark_fixture() -> tuple[Image.Image, dict[str, object]]:
     return img, meta
 
 
+def make_borderless_table_fixture() -> tuple[Image.Image, dict[str, object]]:
+    """1040x440 borderless 4x4 OCR table with a dark filled header row.
+
+    Header cells are white bold text on a #1F2937 fill; body cells are black
+    text on white, with right-aligned numeric columns and one wrapped cell
+    ("Record" / "quarter"). `lines` records the OCR line boxes/text expected
+    for each visual cell line; the Rust layout tests feed them as OCR input.
+    """
+    width, height = 1040, 440
+    white = (255, 255, 255)
+    black = (0, 0, 0)
+    header_fill = (31, 41, 55)
+    img = Image.new("RGB", (width, height), white)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([36, 40, 1004, 112], fill=header_fill)
+    header_font = _style_font(True, False, 28)
+    body_font = _style_font(False, False, 24)
+    col_bounds = [(50, 300), (320, 560), (580, 760), (780, 990)]
+    entries: list[dict[str, object]] = []
+
+    def record(text: str, xy: tuple[float, float], font: ImageFont.FreeTypeFont) -> None:
+        bbox = draw.textbbox(xy, text, font=font)
+        entries.append({"text": text, "bbox": [int(round(v)) for v in bbox]})
+
+    def draw_centered(text: str, x0: int, x1: int, center_y: float, font, fill) -> None:
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+        x = x0 + (x1 - x0 - (right - left)) / 2.0 - left
+        y = center_y - (bottom - top) / 2.0 - top
+        draw.text((x, y), text, font=font, fill=fill)
+        record(text, (x, y), font)
+
+    def draw_left(text: str, x0: int, y_top: float, font, fill) -> None:
+        left, top, _, _ = draw.textbbox((0, 0), text, font=font)
+        xy = (x0 - left, y_top - top)
+        draw.text(xy, text, font=font, fill=fill)
+        record(text, xy, font)
+
+    def draw_right(text: str, x1: int, y_top: float, font, fill) -> None:
+        _, top, right, _ = draw.textbbox((0, 0), text, font=font)
+        xy = (x1 - right, y_top - top)
+        draw.text(xy, text, font=font, fill=fill)
+        record(text, xy, font)
+
+    header_y = (40 + 112) / 2.0
+    for text, (x0, x1) in zip(("Region", "Revenue", "Change", "Comment"), col_bounds):
+        draw_centered(text, x0, x1, header_y, header_font, white)
+
+    body_rows = (
+        (146.0, ("North America", "1,240", "+12%", "Record")),
+        (236.0, ("Europe", "980", "+4%", "Steady")),
+        (326.0, ("Asia Pacific", "1,510", "+18%", "Expanding")),
+    )
+    for y_top, (region, revenue, change, comment) in body_rows:
+        draw_left(region, 70, y_top, body_font, black)
+        draw_right(revenue, 540, y_top, body_font, black)
+        draw_right(change, 740, y_top, body_font, black)
+        draw_left(comment, 800, y_top, body_font, black)
+        if comment == "Record":
+            draw_left("quarter", 800, y_top + 28.0, body_font, black)
+
+    meta: dict[str, object] = {
+        "header_fill": "#1F2937",
+        "header_color": "#FFFFFF",
+        "body_color": "#000000",
+        "lines": entries,
+    }
+    return img, meta
+
+
 def make_ocr_preprocess_fixtures() -> dict[str, Image.Image]:
     """Deterministic scan fixtures for `unidoc_ocr::preprocess`.
 
@@ -254,6 +323,17 @@ def main() -> None:
         json.dumps(dark_styles_meta, indent=2) + "\n", encoding="utf-8"
     )
     written.append(f"styles_dark.json ({dark_styles_json.stat().st_size} bytes)")
+
+    # Borderless OCR table fixture: dark header fill with white bold text and
+    # white body rows with black text and one wrapped cell.
+    borderless_img, borderless_meta = make_borderless_table_fixture()
+    save("borderless_table.png", borderless_img, format="PNG")
+    borderless_json = OUT / "borderless_table.json"
+    borderless_json.write_text(
+        json.dumps(borderless_meta, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    written.append(f"borderless_table.json ({borderless_json.stat().st_size} bytes)")
 
     # Scan preprocessing fixtures: clean upright control, low-DPI text and a
     # skewed/shadowed/noisy page.

@@ -76,7 +76,93 @@ const HEADER_TOKENS: &[&str] = &[
     "notes",
     "description",
     "value",
+    // OCR borderless tables often have one- or two-word English/Russian
+    // headers; these tokens also steer header centring and evidence checks.
+    "region",
+    "country",
+    "city",
+    "address",
+    "phone",
+    "email",
+    "code",
+    "item",
+    "product",
+    "price",
+    "cost",
+    "status",
+    "type",
+    "year",
+    "month",
+    "period",
+    "number",
+    "change",
+    "revenue",
+    "comment",
+    "result",
+    "score",
+    "unit",
+    "регион",
+    "страна",
+    "город",
+    "адрес",
+    "телефон",
+    "код",
+    "товар",
+    "продукт",
+    "цена",
+    "стоимост",
+    "статус",
+    "тип",
+    "вид",
+    "год",
+    "месяц",
+    "период",
+    "номер",
+    "показател",
+    "значени",
+    "изменени",
+    "выручк",
+    "прибыл",
+    "коммент",
+    "название",
+    "фио",
+    "характеристик",
+    "единиц",
 ];
+
+/// Maximum words in one OCR line of a borderless table cell.
+const BORDERLESS_MAX_CELL_WORDS: usize = 5;
+/// Maximum characters in one OCR line of a borderless table cell.
+const BORDERLESS_MAX_CELL_CHARS: usize = 42;
+/// Maximum mean words per OCR line across a borderless table. Prose lines
+/// average far more; short tables stay near one or two words per cell line.
+const BORDERLESS_MAX_AVG_WORDS: f64 = 3.0;
+/// Horizontal gap above which adjacent OCR lines of one visual row are
+/// separate cells, as a factor of the page's median OCR line height.
+const BORDERLESS_CELL_GAP_FACTOR: f64 = 0.9;
+/// Minimum horizontal gap between adjacent column extents, as a factor of the
+/// median OCR line height.
+const BORDERLESS_COLUMN_GAP_FACTOR: f64 = 0.4;
+/// Column edge alignment tolerance: factor of the median line height, clamped
+/// to sensible pixel bounds (OCR boxes jitter by a few pixels).
+const BORDERLESS_ALIGN_FACTOR: f64 = 0.35;
+const BORDERLESS_ALIGN_MIN: f64 = 3.0;
+const BORDERLESS_ALIGN_MAX: f64 = 12.0;
+/// A single-cell row within this vertical gap (factor of median line height)
+/// of a cell joins it as a wrapped continuation line.
+const BORDERLESS_CONTINUATION_GAP_FACTOR: f64 = 0.9;
+/// Adjacent full rows closer than this factor are wrapped lines of the same
+/// table row (all cells multi-line) rather than separate table rows.
+const BORDERLESS_ROW_MERGE_GAP_FACTOR: f64 = 0.3;
+/// Candidate rows further apart than this factor are not one table run.
+const BORDERLESS_MAX_ROW_GAP_FACTOR: f64 = 5.0;
+/// Minimal interval overlap ratio for an OCR cell to belong to a column.
+const BORDERLESS_MATCH_RATIO: f64 = 0.5;
+/// Row background is reported as a cell fill below this median luma, or for
+/// visibly saturated fills up to a lighter luma.
+const BORDERLESS_FILL_MAX_LUMA: f64 = 170.0;
+const BORDERLESS_FILL_CHROMA: f64 = 48.0;
+const BORDERLESS_FILL_LIGHT_LUMA: f64 = 235.0;
 
 /// One table grid detected on a raster image, in pixel coordinates
 /// (top-left origin).
@@ -888,16 +974,76 @@ struct CellEntry {
     rotation: f64,
 }
 
-fn build_table(
+fn header_token_matches(lower_text: &str, token: &str) -> bool {
+    let short_alpha = token.chars().count() <= 3 && token.chars().all(char::is_alphabetic);
+    if short_alpha {
+        // Three-letter tokens such as "вид"/"код"/"qty" must be whole words:
+        // substring matching would hit words like "индивидуальный".
+        lower_text
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| word == token)
+    } else {
+        lower_text.contains(token)
+    }
+}
+
+fn header_vocabulary_hits(lower_text: &str) -> usize {
+    HEADER_TOKENS
+        .iter()
+        .filter(|token| header_token_matches(lower_text, token))
+        .count()
+}
+
+/// One cell of an assembled table grid, in pixel grid coordinates.
+struct RawCell {
+    row: usize,
+    col: usize,
+    row_end: usize,
+    col_end: usize,
+    items: Vec<usize>,
+}
+
+/// How strictly the first row must look like a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderPolicy {
+    /// Ruling-line grids keep the established two-token requirement.
+    RuleGrid,
+    /// Borderless grids have short rows (often only two cells), so one RU/EN
+    /// header token (or a dark filled first row) marks a header.
+    Borderless,
+}
+
+struct AssembleInput<'a> {
+    col_edges: &'a [f64],
+    row_edges: &'a [f64],
+    row_fills: &'a [Option<String>],
+    border_color: &'a str,
+    border_width: f64,
+    header_policy: HeaderPolicy,
+    /// Column alignment inferred from OCR cell geometry for borderless
+    /// tables; ruling-line grids derive it from cell gaps instead.
+    column_align_hint: Option<&'a [String]>,
+    raw_cells: Vec<RawCell>,
+}
+
+fn assemble_table(
     image: &RgbImage,
-    masks: &Masks,
-    grid: &GridInfo,
     lines: &[OcrLineInput],
     ctx: &OcrLayoutContext<'_>,
-    consumed: &mut [bool],
+    input: AssembleInput<'_>,
 ) -> Option<Block> {
-    let n_rows = grid.row_edges.len().checked_sub(1)?;
-    let n_cols = grid.col_edges.len().checked_sub(1)?;
+    let AssembleInput {
+        col_edges,
+        row_edges,
+        row_fills,
+        border_color,
+        border_width,
+        header_policy,
+        column_align_hint,
+        mut raw_cells,
+    } = input;
+    let n_rows = row_edges.len().checked_sub(1)?;
+    let n_cols = col_edges.len().checked_sub(1)?;
     if n_rows == 0 || n_cols == 0 {
         return None;
     }
@@ -911,226 +1057,157 @@ fn build_table(
     } else {
         1.0
     };
-
-    // Assign OCR lines whose centre falls inside the grid to raw (row, column)
-    // slots. A line wider than one column lands in the column with the largest
-    // overlap; merged cells gather the slots they span later.
-    let mut slots: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); n_cols]; n_rows];
-    let grid_left = grid.col_edges[0];
-    let grid_right = grid.col_edges[n_cols];
-    let grid_top = grid.row_edges[0];
-    let grid_bottom = grid.row_edges[n_rows];
-    for (index, line) in lines.iter().enumerate() {
-        if consumed[index] || collapse_whitespace(&line.text).is_empty() {
-            continue;
-        }
-        let bbox = line.bbox;
-        if !bbox.iter().all(|value| value.is_finite()) {
-            continue;
-        }
-        let cx = (bbox[0] + bbox[2]) / 2.0;
-        let cy = (bbox[1] + bbox[3]) / 2.0;
-        if cx < grid_left - CELL_MARGIN
-            || cx > grid_right + CELL_MARGIN
-            || cy < grid_top - CELL_MARGIN
-            || cy > grid_bottom + CELL_MARGIN
-        {
-            continue;
-        }
-        let mut row = n_rows - 1;
-        for r in 0..n_rows {
-            if cy >= grid.row_edges[r] - CELL_MARGIN && cy <= grid.row_edges[r + 1] + CELL_MARGIN {
-                row = r;
-                break;
-            }
-        }
-        let mut col = 0;
-        let mut best_overlap = -1.0_f64;
-        for c in 0..n_cols {
-            let overlap =
-                (bbox[2].min(grid.col_edges[c + 1]) - bbox[0].max(grid.col_edges[c])).max(0.0);
-            if overlap > best_overlap {
-                best_overlap = overlap;
-                col = c;
-            }
-        }
-        slots[row][col].push(index);
-        consumed[index] = true;
-    }
+    raw_cells.sort_by_key(|cell| (cell.row, cell.col));
 
     let mut entries: Vec<CellEntry> = Vec::new();
     let mut row_text: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
-    let mut covered = vec![vec![false; n_cols]; n_rows];
     let mut column_gaps: BTreeMap<usize, Vec<(usize, f64, f64)>> = BTreeMap::new();
+    for cell in raw_cells {
+        let (row, col, row_end, col_end) = (cell.row, cell.col, cell.row_end, cell.col_end);
+        if row >= n_rows
+            || col >= n_cols
+            || row_end > n_rows
+            || col_end > n_cols
+            || row_end <= row
+            || col_end <= col
+        {
+            continue;
+        }
+        let cell_x0 = col_edges[col];
+        let cell_x1 = col_edges[col_end];
+        let cell_y0 = row_edges[row];
+        let cell_y1 = row_edges[row_end];
+        let bbox_px = [cell_x0, cell_y0, cell_x1, cell_y1];
+        let width_px = (cell_x1 - cell_x0).max(1.0);
+        let colspan = col_end - col;
+        let is_full_span = colspan == n_cols;
 
-    for row in 0..n_rows {
-        for col in 0..n_cols {
-            if covered[row][col] {
-                continue;
-            }
-            let mut col_end = col + 1;
-            while col_end < n_cols
-                && !vertical_rule_present(grid, masks, row, col_end, n_cols)
-                && !covered[row][col_end]
-            {
-                col_end += 1;
-            }
-            let cell_x0 = grid.col_edges[col];
-            let cell_x1 = grid.col_edges[col_end];
-            let mut row_end = row + 1;
-            while row_end < n_rows {
-                let free = (col..col_end).all(|cc| !covered[row_end][cc]);
-                if !free {
-                    break;
-                }
-                if horizontal_rule_span(grid, masks, row_end, cell_x0, cell_x1) >= COVERAGE_MIN {
-                    break;
-                }
-                if !vertical_rule_present(grid, masks, row_end, col, n_cols)
-                    || !vertical_rule_present(grid, masks, row_end, col_end, n_cols)
-                {
-                    break;
-                }
-                row_end += 1;
-            }
-            let cell_y0 = grid.row_edges[row];
-            let cell_y1 = grid.row_edges[row_end];
-            let bbox_px = [cell_x0, cell_y0, cell_x1, cell_y1];
-            let width_px = (cell_x1 - cell_x0).max(1.0);
-            let colspan = col_end - col;
-            let is_full_span = colspan == n_cols;
-
-            let mut items: Vec<usize> = Vec::new();
-            for row_slots in slots.iter().take(row_end).skip(row) {
-                for cell_slots in row_slots.iter().take(col_end).skip(col) {
-                    items.extend(cell_slots.iter().copied());
-                }
-            }
-            let content = build_cell_content(lines, &items, image, ctx);
-            let (raw_align, pad_left, pad_right, left_gap, right_gap) = if content.has_items {
-                let left_gap = (content.min_x - cell_x0).max(0.0);
-                let right_gap = (cell_x1 - content.max_x).max(0.0);
-                if (left_gap - right_gap).abs() <= (width_px * 0.12).max(4.0) {
-                    ("center", PAD_DEFAULT, PAD_DEFAULT, left_gap, right_gap)
-                } else if right_gap <= (width_px * 0.06).max(4.0) {
-                    (
-                        "right",
-                        PAD_DEFAULT,
-                        (right_gap * scale_x).min(PAD_MAX),
-                        left_gap,
-                        right_gap,
-                    )
-                } else {
-                    (
-                        "left",
-                        (left_gap * scale_x).min(PAD_MAX),
-                        PAD_DEFAULT,
-                        left_gap,
-                        right_gap,
-                    )
-                }
-            } else {
-                ("left", PAD_DEFAULT, PAD_DEFAULT, 0.0, 0.0)
-            };
-            let (pad_top, pad_bottom) = if content.has_items {
+        let content = build_cell_content(lines, &cell.items, image, ctx);
+        let (raw_align, pad_left, pad_right, left_gap, right_gap) = if content.has_items {
+            let left_gap = (content.min_x - cell_x0).max(0.0);
+            let right_gap = (cell_x1 - content.max_x).max(0.0);
+            if (left_gap - right_gap).abs() <= (width_px * 0.12).max(4.0) {
+                ("center", PAD_DEFAULT, PAD_DEFAULT, left_gap, right_gap)
+            } else if right_gap <= (width_px * 0.06).max(4.0) {
                 (
-                    ((content.min_y - cell_y0).max(0.0) * scale_y).min(PAD_MAX),
-                    ((cell_y1 - content.max_y).max(0.0) * scale_y).min(PAD_MAX),
+                    "right",
+                    PAD_DEFAULT,
+                    (right_gap * scale_x).min(PAD_MAX),
+                    left_gap,
+                    right_gap,
                 )
             } else {
-                (0.0, 0.0)
-            };
-            if content.has_items && colspan == 1 && !is_full_span {
-                column_gaps.entry(col).or_default().push((
-                    row,
-                    left_gap / width_px,
-                    right_gap / width_px,
-                ));
+                (
+                    "left",
+                    (left_gap * scale_x).min(PAD_MAX),
+                    PAD_DEFAULT,
+                    left_gap,
+                    right_gap,
+                )
             }
-            if !content.text.is_empty() {
-                row_text[row][col] = content.text.clone();
-            }
-            let fill = grid
-                .row_fills
-                .get(row)
-                .and_then(Clone::clone)
-                .unwrap_or_default();
-            entries.push(CellEntry {
+        } else {
+            ("left", PAD_DEFAULT, PAD_DEFAULT, 0.0, 0.0)
+        };
+        let (pad_top, pad_bottom) = if content.has_items {
+            (
+                ((content.min_y - cell_y0).max(0.0) * scale_y).min(PAD_MAX),
+                ((cell_y1 - content.max_y).max(0.0) * scale_y).min(PAD_MAX),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        if content.has_items && colspan == 1 && !is_full_span {
+            column_gaps.entry(col).or_default().push((
                 row,
-                col,
-                row_end,
-                col_end,
-                bbox: bbox_px,
-                text: content.text,
-                runs: content.runs,
-                color: content
-                    .style
-                    .as_ref()
-                    .map(|style| style.color.clone())
-                    .unwrap_or_default(),
-                font_size: content.font_size,
-                bold: content.style.as_ref().is_some_and(|style| style.bold),
-                italic: content.style.as_ref().is_some_and(|style| style.italic),
-                align: raw_align.to_string(),
-                pad_left,
-                pad_right,
-                pad_top,
-                pad_bottom,
-                left_gap,
-                right_gap,
-                fill,
-                rotation: content.rotation,
-            });
-            for (rr, row_covered) in covered.iter_mut().enumerate().take(row_end).skip(row) {
-                for (cc, slot) in row_covered.iter_mut().enumerate().take(col_end).skip(col) {
-                    if rr != row || cc != col {
-                        *slot = true;
-                    }
-                }
-            }
+                left_gap / width_px,
+                right_gap / width_px,
+            ));
         }
+        if !content.text.is_empty() {
+            row_text[row][col] = content.text.clone();
+        }
+        let fill = row_fills
+            .get(row)
+            .and_then(Clone::clone)
+            .unwrap_or_default();
+        entries.push(CellEntry {
+            row,
+            col,
+            row_end,
+            col_end,
+            bbox: bbox_px,
+            text: content.text,
+            runs: content.runs,
+            color: content
+                .style
+                .as_ref()
+                .map(|style| style.color.clone())
+                .unwrap_or_default(),
+            font_size: content.font_size,
+            bold: content.style.as_ref().is_some_and(|style| style.bold),
+            italic: content.style.as_ref().is_some_and(|style| style.italic),
+            align: raw_align.to_string(),
+            pad_left,
+            pad_right,
+            pad_top,
+            pad_bottom,
+            left_gap,
+            right_gap,
+            fill,
+            rotation: content.rotation,
+        });
     }
 
-    // Header row detection mirrors `_grid_to_table`: a filled first row or
-    // header vocabulary marks row 0 as a header (continuation tables may
-    // start with data rows, so row 0 is not assumed blindly).
+    // Header row detection: a filled first row or header vocabulary marks row
+    // 0 as a header (continuation tables may start with data rows, so row 0 is
+    // not assumed blindly).
     let mut header_rows: HashSet<usize> = HashSet::new();
     if !row_text.is_empty() {
         let first = row_text[0].join(" ").to_lowercase();
-        let hits = HEADER_TOKENS
-            .iter()
-            .filter(|token| first.contains(**token))
-            .count();
-        if hits >= 2
+        let hits = header_vocabulary_hits(&first);
+        let hits_needed = match header_policy {
+            HeaderPolicy::RuleGrid => 2,
+            HeaderPolicy::Borderless => 1,
+        };
+        if hits >= hits_needed
             || first.contains('№')
             || first.starts_with("таблица")
             || first.starts_with("table")
-            || grid.row_fills.first().is_some_and(Option::is_some)
+            || row_fills.first().is_some_and(Option::is_some)
         {
             header_rows.insert(0);
         }
     }
 
-    // One alignment per body column from median left/right gaps; header and
-    // full-span rows stay centred like the source tables.
+    // One alignment per body column from the geometry hint (borderless) or
+    // median left/right gaps (rule grids); header and full-span rows stay
+    // centred like the source tables.
     let mut column_align: BTreeMap<usize, String> = BTreeMap::new();
-    for (col, gaps) in &column_gaps {
-        let body: Vec<(f64, f64)> = gaps
-            .iter()
-            .filter(|(row, _, _)| !header_rows.contains(row))
-            .map(|&(_, left, right)| (left, right))
-            .collect();
-        if body.len() < 2 {
-            continue;
+    if let Some(hint) = column_align_hint {
+        for (col, align) in hint.iter().enumerate() {
+            if col < n_cols && !align.is_empty() {
+                column_align.insert(col, align.clone());
+            }
         }
-        let left_med = median_f64(body.iter().map(|gap| gap.0).collect());
-        let right_med = median_f64(body.iter().map(|gap| gap.1).collect());
-        if left_med <= 0.09 && right_med >= left_med * 1.5 {
-            column_align.insert(*col, "left".to_string());
-        } else if right_med <= 0.09 && left_med >= right_med * 1.5 {
-            column_align.insert(*col, "right".to_string());
-        } else if (left_med - right_med).abs() <= 0.12 {
-            column_align.insert(*col, "center".to_string());
+    } else {
+        for (col, gaps) in &column_gaps {
+            let body: Vec<(f64, f64)> = gaps
+                .iter()
+                .filter(|(row, _, _)| !header_rows.contains(row))
+                .map(|&(_, left, right)| (left, right))
+                .collect();
+            if body.len() < 2 {
+                continue;
+            }
+            let left_med = median_f64(body.iter().map(|gap| gap.0).collect());
+            let right_med = median_f64(body.iter().map(|gap| gap.1).collect());
+            if left_med <= 0.09 && right_med >= left_med * 1.5 {
+                column_align.insert(*col, "left".to_string());
+            } else if right_med <= 0.09 && left_med >= right_med * 1.5 {
+                column_align.insert(*col, "right".to_string());
+            } else if (left_med - right_med).abs() <= 0.12 {
+                column_align.insert(*col, "center".to_string());
+            }
         }
     }
 
@@ -1191,35 +1268,1079 @@ fn build_table(
         });
     }
 
-    let col_edges_pt: Vec<f64> = grid
-        .col_edges
+    let col_edges_pt: Vec<f64> = col_edges
         .iter()
         .map(|&x| round2(ctx.map.ox + x * ctx.map.sx))
         .collect();
-    let row_edges_pt: Vec<f64> = grid
-        .row_edges
+    let row_edges_pt: Vec<f64> = row_edges
         .iter()
         .map(|&y| round2(ctx.map.oy + y * ctx.map.sy))
         .collect();
-    let table_bbox = round_bbox(ctx.map.map_bbox(grid.bbox));
-    let border_width = if grid.border_thickness > 0.0 && ctx.map.sx.is_finite() && ctx.map.sx > 0.0
-    {
-        round2((grid.border_thickness * ctx.map.sx).clamp(0.5, 1.0))
-    } else {
-        DEFAULT_BORDER_WIDTH
-    };
+    let table_bbox = round_bbox(ctx.map.map_bbox([
+        col_edges[0],
+        row_edges[0],
+        col_edges[n_cols],
+        row_edges[n_rows],
+    ]));
     let table = Table {
         rows: row_text,
         bbox: Some(table_bbox),
         col_edges: col_edges_pt,
         row_edges: row_edges_pt,
         cells,
-        border_color: grid.border_color.clone(),
+        border_color: border_color.to_string(),
         border_width,
     };
     let mut block = Block::new(BlockKind::Table, table_bbox);
     block.table = Some(table);
     Some(block)
+}
+
+fn build_table(
+    image: &RgbImage,
+    masks: &Masks,
+    grid: &GridInfo,
+    lines: &[OcrLineInput],
+    ctx: &OcrLayoutContext<'_>,
+    consumed: &mut [bool],
+) -> Option<Block> {
+    let n_rows = grid.row_edges.len().checked_sub(1)?;
+    let n_cols = grid.col_edges.len().checked_sub(1)?;
+    if n_rows == 0 || n_cols == 0 {
+        return None;
+    }
+
+    // Assign OCR lines whose centre falls inside the grid to raw (row, column)
+    // slots. A line wider than one column lands in the column with the largest
+    // overlap; merged cells gather the slots they span later.
+    let mut slots: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); n_cols]; n_rows];
+    let grid_left = grid.col_edges[0];
+    let grid_right = grid.col_edges[n_cols];
+    let grid_top = grid.row_edges[0];
+    let grid_bottom = grid.row_edges[n_rows];
+    for (index, line) in lines.iter().enumerate() {
+        if consumed[index] || collapse_whitespace(&line.text).is_empty() {
+            continue;
+        }
+        let bbox = line.bbox;
+        if !bbox.iter().all(|value| value.is_finite()) {
+            continue;
+        }
+        let cx = (bbox[0] + bbox[2]) / 2.0;
+        let cy = (bbox[1] + bbox[3]) / 2.0;
+        if cx < grid_left - CELL_MARGIN
+            || cx > grid_right + CELL_MARGIN
+            || cy < grid_top - CELL_MARGIN
+            || cy > grid_bottom + CELL_MARGIN
+        {
+            continue;
+        }
+        let mut row = n_rows - 1;
+        for r in 0..n_rows {
+            if cy >= grid.row_edges[r] - CELL_MARGIN && cy <= grid.row_edges[r + 1] + CELL_MARGIN {
+                row = r;
+                break;
+            }
+        }
+        let mut col = 0;
+        let mut best_overlap = -1.0_f64;
+        for c in 0..n_cols {
+            let overlap =
+                (bbox[2].min(grid.col_edges[c + 1]) - bbox[0].max(grid.col_edges[c])).max(0.0);
+            if overlap > best_overlap {
+                best_overlap = overlap;
+                col = c;
+            }
+        }
+        slots[row][col].push(index);
+        consumed[index] = true;
+    }
+
+    let mut raw_cells: Vec<RawCell> = Vec::new();
+    let mut covered = vec![vec![false; n_cols]; n_rows];
+    for row in 0..n_rows {
+        for col in 0..n_cols {
+            if covered[row][col] {
+                continue;
+            }
+            let mut col_end = col + 1;
+            while col_end < n_cols
+                && !vertical_rule_present(grid, masks, row, col_end, n_cols)
+                && !covered[row][col_end]
+            {
+                col_end += 1;
+            }
+            let cell_x0 = grid.col_edges[col];
+            let cell_x1 = grid.col_edges[col_end];
+            let mut row_end = row + 1;
+            while row_end < n_rows {
+                let free = (col..col_end).all(|cc| !covered[row_end][cc]);
+                if !free {
+                    break;
+                }
+                if horizontal_rule_span(grid, masks, row_end, cell_x0, cell_x1) >= COVERAGE_MIN {
+                    break;
+                }
+                if !vertical_rule_present(grid, masks, row_end, col, n_cols)
+                    || !vertical_rule_present(grid, masks, row_end, col_end, n_cols)
+                {
+                    break;
+                }
+                row_end += 1;
+            }
+            let mut items: Vec<usize> = Vec::new();
+            for row_slots in slots.iter().take(row_end).skip(row) {
+                for cell_slots in row_slots.iter().take(col_end).skip(col) {
+                    items.extend(cell_slots.iter().copied());
+                }
+            }
+            raw_cells.push(RawCell {
+                row,
+                col,
+                row_end,
+                col_end,
+                items,
+            });
+            for (rr, row_covered) in covered.iter_mut().enumerate().take(row_end).skip(row) {
+                for (cc, slot) in row_covered.iter_mut().enumerate().take(col_end).skip(col) {
+                    if rr != row || cc != col {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let border_width = if grid.border_thickness > 0.0 && ctx.map.sx.is_finite() && ctx.map.sx > 0.0
+    {
+        round2((grid.border_thickness * ctx.map.sx).clamp(0.5, 1.0))
+    } else {
+        DEFAULT_BORDER_WIDTH
+    };
+    assemble_table(
+        image,
+        lines,
+        ctx,
+        AssembleInput {
+            col_edges: &grid.col_edges,
+            row_edges: &grid.row_edges,
+            row_fills: &grid.row_fills,
+            border_color: &grid.border_color,
+            border_width,
+            header_policy: HeaderPolicy::RuleGrid,
+            column_align_hint: None,
+            raw_cells,
+        },
+    )
+}
+
+fn word_count(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+fn short_cell_text(text: &str) -> bool {
+    let words = word_count(text);
+    (1..=BORDERLESS_MAX_CELL_WORDS).contains(&words)
+        && text.chars().count() <= BORDERLESS_MAX_CELL_CHARS
+}
+
+/// Numeric/date/currency cell content (digits plus separators, signs,
+/// percent and currency marks). Plain text cells are not numeric.
+fn numeric_like(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_digit = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+            continue;
+        }
+        if matches!(
+            ch,
+            ' ' | '\u{a0}'
+                | ','
+                | '.'
+                | '+'
+                | '-'
+                | '%'
+                | '$'
+                | '€'
+                | '£'
+                | '¥'
+                | '₽'
+                | '#'
+                | '/'
+                | ':'
+                | 'x'
+                | 'X'
+        ) {
+            continue;
+        }
+        return false;
+    }
+    has_digit
+}
+
+fn cell_text(lines: &[OcrLineInput], indices: &[usize]) -> String {
+    indices
+        .iter()
+        .filter_map(|&index| lines.get(index))
+        .map(|line| collapse_whitespace(&line.text))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone)]
+struct BorderlessCell {
+    lines: Vec<usize>,
+    x0: f64,
+    x1: f64,
+    top: f64,
+    bottom: f64,
+}
+
+#[derive(Debug, Clone)]
+struct OcrVisualRow {
+    cells: Vec<BorderlessCell>,
+    top: f64,
+    bottom: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ColumnTrack {
+    intervals: Vec<(f64, f64)>,
+}
+
+#[derive(Debug, Clone)]
+struct RunCell {
+    col_start: usize,
+    col_end: usize,
+    x0: f64,
+    x1: f64,
+    top: f64,
+    bottom: f64,
+    lines: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct RunRow {
+    cells: Vec<RunCell>,
+    top: f64,
+    bottom: f64,
+}
+
+struct BorderlessRun {
+    rows: Vec<RunRow>,
+    tracks: Vec<ColumnTrack>,
+}
+
+fn same_visual_row(a_top: f64, a_bottom: f64, b_top: f64, b_bottom: f64) -> bool {
+    let min_h = (a_bottom - a_top).min(b_bottom - b_top);
+    if !min_h.is_finite() || min_h <= 0.0 {
+        return false;
+    }
+    let overlap = a_bottom.min(b_bottom) - a_top.max(b_top);
+    overlap >= 0.5 * min_h
+}
+
+/// Cluster OCR lines by y-centre into visual rows and split each row into
+/// cells at horizontal gaps wider than [`BORDERLESS_CELL_GAP_FACTOR`] times
+/// the median line height.
+fn borderless_visual_rows(lines: &[OcrLineInput], consumed: &[bool]) -> (Vec<OcrVisualRow>, f64) {
+    let mut heights: Vec<f64> = Vec::new();
+    let mut indices: Vec<usize> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if consumed.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        if collapse_whitespace(&line.text).is_empty() {
+            continue;
+        }
+        let bbox = line.bbox;
+        if !bbox.iter().all(|value| value.is_finite()) || bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
+            continue;
+        }
+        if line_rotation(line) != 0.0 {
+            continue;
+        }
+        heights.push(bbox[3] - bbox[1]);
+        indices.push(index);
+    }
+    let median_h = median_f64(heights).max(1.0);
+    indices.sort_by(|&a, &b| {
+        let center_a = (lines[a].bbox[1] + lines[a].bbox[3]) / 2.0;
+        let center_b = (lines[b].bbox[1] + lines[b].bbox[3]) / 2.0;
+        center_a
+            .total_cmp(&center_b)
+            .then_with(|| lines[a].bbox[0].total_cmp(&lines[b].bbox[0]))
+    });
+    let mut groups: Vec<(Vec<usize>, f64, f64)> = Vec::new();
+    for index in indices {
+        let bbox = lines[index].bbox;
+        if let Some((members, top, bottom)) = groups.last_mut() {
+            if same_visual_row(*top, *bottom, bbox[1], bbox[3]) {
+                members.push(index);
+                *top = top.min(bbox[1]);
+                *bottom = bottom.max(bbox[3]);
+                continue;
+            }
+        }
+        groups.push((vec![index], bbox[1], bbox[3]));
+    }
+    let mut rows: Vec<OcrVisualRow> = Vec::with_capacity(groups.len());
+    for (mut members, top, bottom) in groups {
+        members.sort_by(|&a, &b| lines[a].bbox[0].total_cmp(&lines[b].bbox[0]));
+        let mut cells: Vec<BorderlessCell> = Vec::new();
+        for index in members {
+            let bbox = lines[index].bbox;
+            if let Some(current) = cells.last_mut() {
+                let gap = bbox[0] - current.x1;
+                if gap <= BORDERLESS_CELL_GAP_FACTOR * median_h {
+                    current.lines.push(index);
+                    current.x0 = current.x0.min(bbox[0]);
+                    current.x1 = current.x1.max(bbox[2]);
+                    current.top = current.top.min(bbox[1]);
+                    current.bottom = current.bottom.max(bbox[3]);
+                    continue;
+                }
+            }
+            cells.push(BorderlessCell {
+                lines: vec![index],
+                x0: bbox[0],
+                x1: bbox[2],
+                top: bbox[1],
+                bottom: bbox[3],
+            });
+        }
+        rows.push(OcrVisualRow { cells, top, bottom });
+    }
+    (rows, median_h)
+}
+
+fn is_candidate_row(row: &OcrVisualRow, lines: &[OcrLineInput]) -> bool {
+    row.cells.len() >= 2
+        && row
+            .cells
+            .iter()
+            .all(|cell| short_cell_text(&cell_text(lines, &cell.lines)))
+}
+
+fn interval_match_ratio(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let overlap = (a.1.min(b.1) - a.0.max(b.0)).max(0.0);
+    let min_width = (a.1 - a.0).min(b.1 - b.0);
+    if min_width <= 1e-6 {
+        0.0
+    } else {
+        overlap / min_width
+    }
+}
+
+fn matching_tracks(cell: &BorderlessCell, tracks: &[ColumnTrack]) -> Vec<usize> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            let best = track
+                .intervals
+                .iter()
+                .map(|&interval| interval_match_ratio((cell.x0, cell.x1), interval))
+                .fold(0.0_f64, f64::max);
+            (best >= BORDERLESS_MATCH_RATIO).then_some(index)
+        })
+        .collect()
+}
+
+fn start_run(row: &OcrVisualRow) -> BorderlessRun {
+    let mut cells = Vec::with_capacity(row.cells.len());
+    let mut tracks = Vec::with_capacity(row.cells.len());
+    for (col, cell) in row.cells.iter().enumerate() {
+        cells.push(RunCell {
+            col_start: col,
+            col_end: col + 1,
+            x0: cell.x0,
+            x1: cell.x1,
+            top: cell.top,
+            bottom: cell.bottom,
+            lines: cell.lines.clone(),
+        });
+        tracks.push(ColumnTrack {
+            intervals: vec![(cell.x0, cell.x1)],
+        });
+    }
+    BorderlessRun {
+        rows: vec![RunRow {
+            cells,
+            top: row.top,
+            bottom: row.bottom,
+        }],
+        tracks,
+    }
+}
+
+/// Match `row` cells to the run's existing columns by horizontal overlap.
+/// Returns `None` when any cell matches no column, matches a non-contiguous
+/// span, or two cells claim the same column.
+fn match_by_overlap(
+    run: &BorderlessRun,
+    row: &OcrVisualRow,
+) -> Option<Vec<(usize, usize, BorderlessCell)>> {
+    let mut assignments: Vec<(usize, usize, BorderlessCell)> = Vec::new();
+    let mut used = vec![false; run.tracks.len()];
+    for cell in &row.cells {
+        let matches = matching_tracks(cell, &run.tracks);
+        let first = *matches.first()?;
+        let last = *matches.last()?;
+        if last + 1 - first != matches.len() || (first..=last).any(|col| used[col]) {
+            return None;
+        }
+        for slot in used.iter_mut().take(last + 1).skip(first) {
+            *slot = true;
+        }
+        assignments.push((first, last + 1, cell.clone()));
+    }
+    Some(assignments)
+}
+
+/// Try to append `row` to the column model of `run`. Cells first match
+/// columns by horizontal overlap (allowing a cell to cover a contiguous
+/// column range, i.e. colspan). When the row has one cell per column, an
+/// ordered left-to-right mapping is accepted as a fallback: centred headers
+/// can be wider or shifted relative to right-aligned body cells while still
+/// occupying the same columns, and later alignment validation checks the body.
+fn extend_run(run: &mut BorderlessRun, row: &OcrVisualRow) -> bool {
+    let assignments = match match_by_overlap(run, row) {
+        Some(assignments) => assignments,
+        None if row.cells.len() == run.tracks.len() => row
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(col, cell)| (col, col + 1, cell.clone()))
+            .collect(),
+        None => return false,
+    };
+    for (start, end, cell) in &assignments {
+        if end - start == 1 {
+            run.tracks[*start].intervals.push((cell.x0, cell.x1));
+        }
+    }
+    let cells = assignments
+        .into_iter()
+        .map(|(start, end, cell)| RunCell {
+            col_start: start,
+            col_end: end,
+            x0: cell.x0,
+            x1: cell.x1,
+            top: cell.top,
+            bottom: cell.bottom,
+            lines: cell.lines,
+        })
+        .collect();
+    run.rows.push(RunRow {
+        cells,
+        top: row.top,
+        bottom: row.bottom,
+    });
+    true
+}
+
+fn intervening_rows_are_continuations(
+    rows: &[OcrVisualRow],
+    lines: &[OcrLineInput],
+    start: usize,
+    end: usize,
+) -> bool {
+    rows[start..end]
+        .iter()
+        .all(|row| row.cells.len() == 1 && short_cell_text(&cell_text(lines, &row.cells[0].lines)))
+}
+
+/// Merge adjacent full rows whose boxes almost touch: those are wrapped
+/// lines of one multi-line table row (all columns multi-line), not separate
+/// table rows. Single wrapped cells next to single-line cells are attached by
+/// [`attach_continuations`] instead.
+fn merge_wrapped_rows(run: &mut BorderlessRun, median_h: f64) {
+    let mut merged: Vec<RunRow> = Vec::new();
+    for row in std::mem::take(&mut run.rows) {
+        let RunRow {
+            cells: next_cells,
+            top: next_top,
+            bottom: next_bottom,
+        } = row;
+        if let Some(last) = merged.last_mut() {
+            let same_shape = last.cells.len() == next_cells.len()
+                && last
+                    .cells
+                    .iter()
+                    .zip(next_cells.iter())
+                    .all(|(a, b)| a.col_start == b.col_start && a.col_end == b.col_end);
+            let gap = next_top - last.bottom;
+            if same_shape && gap < BORDERLESS_ROW_MERGE_GAP_FACTOR * median_h {
+                for (a, b) in last.cells.iter_mut().zip(next_cells) {
+                    a.lines.extend(b.lines);
+                    a.x0 = a.x0.min(b.x0);
+                    a.x1 = a.x1.max(b.x1);
+                    a.top = a.top.min(b.top);
+                    a.bottom = a.bottom.max(b.bottom);
+                }
+                last.top = last.top.min(next_top);
+                last.bottom = last.bottom.max(next_bottom);
+                continue;
+            }
+        }
+        merged.push(RunRow {
+            cells: next_cells,
+            top: next_top,
+            bottom: next_bottom,
+        });
+    }
+    run.rows = merged;
+}
+
+/// Attach single-cell OCR rows stacked just above or below a cell as wrapped
+/// continuation lines of that cell (multi-line cells).
+fn attach_continuations(
+    run: &mut BorderlessRun,
+    all_rows: &[OcrVisualRow],
+    lines: &[OcrLineInput],
+    consumed: &[bool],
+    median_h: f64,
+) {
+    let max_gap = BORDERLESS_CONTINUATION_GAP_FACTOR * median_h;
+    for row in all_rows {
+        if row.cells.len() != 1 {
+            continue;
+        }
+        let cell = &row.cells[0];
+        if cell
+            .lines
+            .iter()
+            .any(|&index| consumed.get(index).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        if !short_cell_text(&cell_text(lines, &cell.lines)) {
+            continue;
+        }
+        let matches = matching_tracks(cell, &run.tracks);
+        if matches.len() != 1 {
+            continue;
+        }
+        let track = matches[0];
+        let mut best: Option<(usize, usize, f64)> = None;
+        for (row_index, run_row) in run.rows.iter().enumerate() {
+            for (cell_index, run_cell) in run_row.cells.iter().enumerate() {
+                if run_cell.col_start != track || run_cell.col_end != track + 1 {
+                    continue;
+                }
+                let gap = (row.top - run_cell.bottom)
+                    .max(run_cell.top - row.bottom)
+                    .max(0.0);
+                if gap > max_gap {
+                    continue;
+                }
+                if best.is_none_or(|(_, _, best_gap)| gap < best_gap) {
+                    best = Some((row_index, cell_index, gap));
+                }
+            }
+        }
+        if let Some((row_index, cell_index, _)) = best {
+            let run_row = &mut run.rows[row_index];
+            let target = &mut run_row.cells[cell_index];
+            target.lines.extend(cell.lines.iter().copied());
+            target.x0 = target.x0.min(cell.x0);
+            target.x1 = target.x1.max(cell.x1);
+            target.top = target.top.min(cell.top);
+            target.bottom = target.bottom.max(cell.bottom);
+            run_row.top = run_row.top.min(row.top);
+            run_row.bottom = run_row.bottom.max(row.bottom);
+        }
+    }
+}
+
+/// Median RGB of the region and a `#RRGGBB` fill when it is visibly darker or
+/// more saturated than white paper (for example a dark table header row).
+fn background_fill(image: &RgbImage, x0: f64, y0: f64, x1: f64, y1: f64) -> Option<String> {
+    if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let max_x = f64::from(width - 1);
+    let max_y = f64::from(height - 1);
+    let ix0 = x0.floor().clamp(0.0, max_x) as u32;
+    let iy0 = y0.floor().clamp(0.0, max_y) as u32;
+    let ix1 = x1.ceil().clamp(f64::from(ix0 + 1), f64::from(width)) as u32;
+    let iy1 = y1.ceil().clamp(f64::from(iy0 + 1), f64::from(height)) as u32;
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return None;
+    }
+    let pixels = (ix1 - ix0) as usize * (iy1 - iy0) as usize;
+    let stride = ((pixels as f64 / 4096.0).sqrt().ceil() as u32).max(1);
+    let mut samples: Vec<[u8; 3]> = Vec::new();
+    let mut y = iy0;
+    while y < iy1 {
+        let mut x = ix0;
+        while x < ix1 {
+            let pixel = image.get_pixel(x, y);
+            samples.push([pixel[0], pixel[1], pixel[2]]);
+            x += stride;
+        }
+        y += stride;
+    }
+    let rgb = median_rgb(&samples)?;
+    let luma = 0.299 * f64::from(rgb[0]) + 0.587 * f64::from(rgb[1]) + 0.114 * f64::from(rgb[2]);
+    let max = rgb[0].max(rgb[1]).max(rgb[2]);
+    let min = rgb[0].min(rgb[1]).min(rgb[2]);
+    let chroma = f64::from(max - min);
+    if luma < BORDERLESS_FILL_MAX_LUMA
+        || (chroma > BORDERLESS_FILL_CHROMA && luma < BORDERLESS_FILL_LIGHT_LUMA)
+    {
+        Some(hex_color(rgb))
+    } else {
+        None
+    }
+}
+
+/// Row fill: vote over the backgrounds of its non-empty cells. A continuous
+/// dark header band or separately filled dark header cells both yield their
+/// `#RRGGBB` fill; white body rows yield `None`.
+fn row_background_fill(image: &RgbImage, row: &RunRow, median_h: f64) -> Option<String> {
+    let pad = (0.25 * median_h).clamp(2.0, 8.0);
+    let mut cell_count = 0usize;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for cell in &row.cells {
+        if cell.lines.is_empty() {
+            continue;
+        }
+        cell_count += 1;
+        if let Some(color) =
+            background_fill(image, cell.x0 - pad, row.top, cell.x1 + pad, row.bottom)
+        {
+            *counts.entry(color).or_insert(0) += 1;
+        }
+    }
+    if cell_count == 0 {
+        return None;
+    }
+    let (color, count) = counts.into_iter().max_by_key(|(_, count)| *count)?;
+    (count * 2 > cell_count).then_some(color)
+}
+
+fn column_alignment(
+    members: &[&RunCell],
+    header_cell: Option<&RunCell>,
+    tolerance: f64,
+) -> Option<&'static str> {
+    let first = members.first()?;
+    let mut left_min = f64::INFINITY;
+    let mut left_max = f64::NEG_INFINITY;
+    let mut right_min = f64::INFINITY;
+    let mut right_max = f64::NEG_INFINITY;
+    let mut center_min = f64::INFINITY;
+    let mut center_max = f64::NEG_INFINITY;
+    for cell in members {
+        left_min = left_min.min(cell.x0);
+        left_max = left_max.max(cell.x0);
+        right_min = right_min.min(cell.x1);
+        right_max = right_max.max(cell.x1);
+        let center = (cell.x0 + cell.x1) / 2.0;
+        center_min = center_min.min(center);
+        center_max = center_max.max(center);
+    }
+    let left_ok = left_max - left_min <= tolerance;
+    let right_ok = right_max - right_min <= tolerance;
+    let center_ok = center_max - center_min <= tolerance;
+    if !(left_ok || right_ok || center_ok) {
+        return None;
+    }
+    if members.len() == 1 {
+        if let Some(header) = header_cell {
+            let left_distance = (first.x0 - header.x0).abs();
+            let right_distance = (first.x1 - header.x1).abs();
+            if right_distance + tolerance < left_distance {
+                return Some("right");
+            }
+            if left_distance + tolerance < right_distance {
+                return Some("left");
+            }
+        }
+        return Some("left");
+    }
+    if left_ok {
+        Some("left")
+    } else if right_ok {
+        Some("right")
+    } else {
+        Some("center")
+    }
+}
+
+fn edges_are_increasing(edges: &[f64]) -> bool {
+    edges.len() >= 2
+        && edges
+            .windows(2)
+            .all(|pair| pair[0].is_finite() && pair[1].is_finite() && pair[1] > pair[0] + 0.25)
+}
+
+fn bboxes_overlap(a: BBox, b: BBox) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+struct BorderlessContext<'a, 'b> {
+    image: &'a RgbImage,
+    lines: &'a [OcrLineInput],
+    ctx: &'a OcrLayoutContext<'b>,
+    all_rows: &'a [OcrVisualRow],
+    consumed: &'a [bool],
+    median_h: f64,
+    rule_boxes: &'a [BBox],
+}
+
+fn finalize_borderless_run(
+    context: &BorderlessContext<'_, '_>,
+    mut run: BorderlessRun,
+) -> Option<(Block, Vec<usize>)> {
+    let BorderlessContext {
+        image,
+        lines,
+        ctx,
+        all_rows,
+        consumed,
+        median_h,
+        rule_boxes,
+    } = *context;
+    merge_wrapped_rows(&mut run, median_h);
+    if run.rows.len() < 2 {
+        return None;
+    }
+    let n_cols = run.tracks.len();
+    if n_cols < 2 {
+        return None;
+    }
+    attach_continuations(&mut run, all_rows, lines, consumed, median_h);
+    let n_rows = run.rows.len();
+    if n_rows < 2 {
+        return None;
+    }
+
+    // Grid shape: every cell maps to valid non-overlapping column ranges and
+    // each row still has at least two cells.
+    let mut cover_count = vec![0usize; n_cols];
+    let mut single_members: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_cols];
+    for (row_index, row) in run.rows.iter().enumerate() {
+        if row.cells.len() < 2 {
+            return None;
+        }
+        let mut sorted: Vec<usize> = (0..row.cells.len()).collect();
+        sorted.sort_by_key(|&cell_index| row.cells[cell_index].col_start);
+        let mut previous_end = 0usize;
+        for cell_index in sorted {
+            let cell = &row.cells[cell_index];
+            if cell.col_start >= cell.col_end
+                || cell.col_end > n_cols
+                || cell.col_start < previous_end
+            {
+                return None;
+            }
+            for slot in cover_count
+                .iter_mut()
+                .take(cell.col_end)
+                .skip(cell.col_start)
+            {
+                *slot += 1;
+            }
+            previous_end = cell.col_end;
+            if cell.col_end - cell.col_start == 1 {
+                single_members[cell.col_start].push((row_index, cell_index));
+            }
+        }
+    }
+    let min_coverage = ((n_rows as f64 * 0.6).ceil() as usize).max(2).min(n_rows);
+    if cover_count.iter().any(|&count| count < min_coverage)
+        || single_members.iter().any(Vec::is_empty)
+    {
+        return None;
+    }
+
+    // Row backgrounds become fills; the first row's fill also marks a header.
+    let row_fills: Vec<Option<String>> = run
+        .rows
+        .iter()
+        .map(|row| row_background_fill(image, row, median_h))
+        .collect();
+    let first_text = run.rows[0]
+        .cells
+        .iter()
+        .map(|cell| cell_text(lines, &cell.lines))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let first_lower = first_text.to_lowercase();
+    let header_vocab = header_vocabulary_hits(&first_lower) >= 1
+        || first_lower.contains('№')
+        || first_lower.starts_with("таблица")
+        || first_lower.starts_with("table");
+    let dark_header = row_fills[0].is_some();
+    let header = header_vocab || dark_header;
+
+    // Column alignment from body-row cell edges (exclude a centred header).
+    let align_tolerance =
+        (BORDERLESS_ALIGN_FACTOR * median_h).clamp(BORDERLESS_ALIGN_MIN, BORDERLESS_ALIGN_MAX);
+    let mut column_align: Vec<String> = vec![String::new(); n_cols];
+    for (col, slot) in column_align.iter_mut().enumerate() {
+        let all_members: Vec<&RunCell> = single_members[col]
+            .iter()
+            .map(|&(row_index, cell_index)| &run.rows[row_index].cells[cell_index])
+            .collect();
+        let body_members: Vec<&RunCell> = single_members[col]
+            .iter()
+            .filter(|&&(row_index, _)| !(header && row_index == 0))
+            .map(|&(row_index, cell_index)| &run.rows[row_index].cells[cell_index])
+            .collect();
+        let members = if body_members.is_empty() {
+            all_members
+        } else {
+            body_members
+        };
+        let header_cell = if header {
+            run.rows[0].cells.iter().find(|cell| {
+                cell.col_start <= col && cell.col_end > col && cell.col_end - cell.col_start == 1
+            })
+        } else {
+            None
+        };
+        let kind = column_alignment(&members, header_cell, align_tolerance)?;
+        *slot = kind.to_string();
+    }
+
+    // Column extents must be separated by real gutters, in column order.
+    let mut hulls: Vec<(f64, f64)> = vec![(f64::INFINITY, f64::NEG_INFINITY); n_cols];
+    for row in &run.rows {
+        for cell in &row.cells {
+            if cell.col_end - cell.col_start == 1 {
+                let col = cell.col_start;
+                hulls[col].0 = hulls[col].0.min(cell.x0);
+                hulls[col].1 = hulls[col].1.max(cell.x1);
+            }
+        }
+    }
+    if hulls
+        .iter()
+        .any(|&(left, right)| !left.is_finite() || !right.is_finite() || right <= left)
+    {
+        return None;
+    }
+    let column_gap_min = BORDERLESS_COLUMN_GAP_FACTOR * median_h;
+    for col in 0..n_cols - 1 {
+        if hulls[col + 1].0 - hulls[col].1 < column_gap_min {
+            return None;
+        }
+    }
+
+    // Short text average and strong evidence: numeric/date column, RU/EN
+    // header vocabulary or a dark filled header. This rejects two-column
+    // prose, paragraphs and plain short-word alignments.
+    let mut total_words = 0usize;
+    let mut line_count = 0usize;
+    for row in &run.rows {
+        for cell in &row.cells {
+            for &index in &cell.lines {
+                let text = lines
+                    .get(index)
+                    .map(|line| collapse_whitespace(&line.text))
+                    .unwrap_or_default();
+                total_words += word_count(&text);
+                line_count += 1;
+            }
+        }
+    }
+    if line_count == 0 {
+        return None;
+    }
+    let avg_words = total_words as f64 / line_count as f64;
+    if avg_words > BORDERLESS_MAX_AVG_WORDS {
+        return None;
+    }
+    let numeric_needed = ((n_rows as f64 * 0.6).ceil() as usize).max(2);
+    let mut numeric_column = false;
+    for col in 0..n_cols {
+        let mut numeric = 0usize;
+        for row in &run.rows {
+            for cell in &row.cells {
+                if cell.col_start == col && cell.col_end == col + 1 {
+                    let text = cell_text(lines, &cell.lines);
+                    if numeric_like(&text) {
+                        numeric += 1;
+                    }
+                }
+            }
+        }
+        if numeric >= numeric_needed {
+            numeric_column = true;
+        }
+    }
+    if !(numeric_column || header_vocab || dark_header) {
+        return None;
+    }
+
+    // Pixel grid edges: columns hug their cell content extents; rows split
+    // midway between adjacent row boxes.
+    let pad_x = (0.15 * median_h).clamp(2.0, 6.0);
+    let mut col_edges: Vec<f64> = Vec::with_capacity(n_cols + 1);
+    col_edges.push(hulls[0].0 - pad_x);
+    for col in 0..n_cols.saturating_sub(1) {
+        col_edges.push((hulls[col].1 + hulls[col + 1].0) / 2.0);
+    }
+    col_edges.push(hulls[n_cols - 1].1 + pad_x);
+    if !edges_are_increasing(&col_edges) {
+        return None;
+    }
+    let pad_y = (0.12 * median_h).clamp(2.0, 5.0);
+    let mut row_edges: Vec<f64> = Vec::with_capacity(n_rows + 1);
+    row_edges.push(run.rows[0].top - pad_y);
+    for row in 1..n_rows {
+        row_edges.push((run.rows[row - 1].bottom + run.rows[row].top) / 2.0);
+    }
+    row_edges.push(run.rows[n_rows - 1].bottom + pad_y);
+    if !edges_are_increasing(&row_edges) {
+        return None;
+    }
+    let table_bbox = [
+        col_edges[0],
+        row_edges[0],
+        col_edges[n_cols],
+        row_edges[n_rows],
+    ];
+    if rule_boxes
+        .iter()
+        .any(|&rule_box| bboxes_overlap(table_bbox, rule_box))
+    {
+        return None;
+    }
+
+    let mut raw_cells: Vec<RawCell> = Vec::new();
+    let mut used_lines: Vec<usize> = Vec::new();
+    for (row_index, row) in run.rows.iter().enumerate() {
+        let mut cells: Vec<&RunCell> = row.cells.iter().collect();
+        cells.sort_by_key(|cell| cell.col_start);
+        let mut covered = vec![false; n_cols];
+        for cell in cells {
+            raw_cells.push(RawCell {
+                row: row_index,
+                col: cell.col_start,
+                row_end: row_index + 1,
+                col_end: cell.col_end,
+                items: cell.lines.clone(),
+            });
+            for slot in covered.iter_mut().take(cell.col_end).skip(cell.col_start) {
+                *slot = true;
+            }
+            used_lines.extend(cell.lines.iter().copied());
+        }
+        for (col, is_covered) in covered.iter().enumerate() {
+            if !is_covered {
+                raw_cells.push(RawCell {
+                    row: row_index,
+                    col,
+                    row_end: row_index + 1,
+                    col_end: col + 1,
+                    items: Vec::new(),
+                });
+            }
+        }
+    }
+    used_lines.sort_unstable();
+    used_lines.dedup();
+    let block = assemble_table(
+        image,
+        lines,
+        ctx,
+        AssembleInput {
+            col_edges: &col_edges,
+            row_edges: &row_edges,
+            row_fills: &row_fills,
+            border_color: "",
+            border_width: 0.0,
+            header_policy: HeaderPolicy::Borderless,
+            column_align_hint: Some(&column_align),
+            raw_cells,
+        },
+    )?;
+    Some((block, used_lines))
+}
+
+/// Detect borderless tables from OCR line geometry: cluster visual rows,
+/// split cells at wide gaps, find consistent columns with aligned body edges,
+/// attach wrapped continuation lines, and validate strong numeric/header/fill
+/// evidence. Returns table blocks and consumes only their lines.
+fn detect_borderless_tables(
+    image: &RgbImage,
+    lines: &[OcrLineInput],
+    ctx: &OcrLayoutContext<'_>,
+    consumed: &mut [bool],
+    rule_boxes: &[BBox],
+) -> Vec<Block> {
+    let (rows, median_h) = borderless_visual_rows(lines, consumed);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let candidates: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_candidate_row(row, lines))
+        .map(|(index, _)| index)
+        .collect();
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut start = 0usize;
+    while start < candidates.len() {
+        let first = candidates[start];
+        let mut run = start_run(&rows[first]);
+        let mut end = start;
+        while end + 1 < candidates.len() {
+            let previous = candidates[end];
+            let next = candidates[end + 1];
+            if !intervening_rows_are_continuations(&rows, lines, previous + 1, next) {
+                break;
+            }
+            if rows[next].top - rows[previous].bottom > BORDERLESS_MAX_ROW_GAP_FACTOR * median_h {
+                break;
+            }
+            if !extend_run(&mut run, &rows[next]) {
+                break;
+            }
+            end += 1;
+        }
+        if run.rows.len() >= 2 {
+            let context = BorderlessContext {
+                image,
+                lines,
+                ctx,
+                all_rows: &rows,
+                consumed,
+                median_h,
+                rule_boxes,
+            };
+            if let Some((block, used)) = finalize_borderless_run(&context, run) {
+                for index in &used {
+                    if let Some(slot) = consumed.get_mut(*index) {
+                        *slot = true;
+                    }
+                }
+                blocks.push(block);
+                start = end + 1;
+                continue;
+            }
+        }
+        start += 1;
+    }
+    blocks
 }
 
 /// Build `BlockKind::Table` blocks from raster grids on a page and consume
@@ -1238,16 +2359,27 @@ pub fn detect_raster_tables(
     lines: &[OcrLineInput],
     ctx: &OcrLayoutContext<'_>,
 ) -> (Vec<Block>, Vec<usize>) {
-    let Some(analysis) = analyze(image) else {
-        return (Vec::new(), Vec::new());
-    };
+    let analysis = analyze(image);
     let mut consumed = vec![false; lines.len()];
     let mut blocks: Vec<Block> = Vec::new();
-    for grid in &analysis.grids {
-        if let Some(block) = build_table(image, &analysis.masks, grid, lines, ctx, &mut consumed) {
-            blocks.push(block);
+    let mut rule_boxes: Vec<BBox> = Vec::new();
+    if let Some(analysis) = analysis {
+        for grid in &analysis.grids {
+            rule_boxes.push(grid.bbox);
+            if let Some(block) =
+                build_table(image, &analysis.masks, grid, lines, ctx, &mut consumed)
+            {
+                blocks.push(block);
+            }
         }
     }
+    blocks.extend(detect_borderless_tables(
+        image,
+        lines,
+        ctx,
+        &mut consumed,
+        &rule_boxes,
+    ));
     blocks.sort_by(|a, b| {
         a.bbox[1]
             .total_cmp(&b.bbox[1])
