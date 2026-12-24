@@ -319,3 +319,40 @@ header/body устранены); первые 4 стр. ResNet по-прежне
 `cargo test --workspace`: 237 passed, 0 failed; `cargo fmt --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check
 licenses bans advisories` — чисто.
+
+## 9. Память и сериализация (Phase 2 Task 10)
+
+Замер пика рабочего множества (PeakWorkingSet64) процесса release-сборки
+`unidoc-engine 0.2.0` на Windows 11 (20 логических CPU, 16 ГБ RAM), вывод
+`parse ... --json -o <file>`, опрос `WorkingSet64`/`PeakWorkingSet64` каждые
+5 мс; модели OCR — `models/manifest.json`, `UNIDOC_MODELS_DIR`/`ORT_DYLIB_PATH`
+заданы. Значения — MB (1 MB = 1 048 576 Б).
+
+| Документ | Стр. | До Task 10 | После Task 10 | Время до → после | Бюджет |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Условия полетов в арктике 2022 год.pdf` (76 стр., цифровой) | 76 | 35.9 MB | **34.8 MB** | 1.71 → 1.67 с | зафиксировано, без регрессии |
+| `samples/quarterly-review.pdf` (цифровой) | 3 | 21.2 MB | **21.2 MB** | 0.07 → 0.08 с | — |
+| `tests/fixtures/corpus/05_scan_cyrillic.pdf` (A4, 200 dpi) | 1 | 283.1 MB | **283.1 MB** | 3.58 → 3.45 с | ≤ 500 MB PASS |
+
+Пик на 76-страничном arctic — около 35 MB (запас >10× до 500 MB), на A4-скане
+200 dpi — 283.1 MB (270.0 MiB; основная доля — загруженные ONNX-модели
+детектора/распознавателя и рендер страницы), бюджет 500 MB выполнен.
+JSON-выводы до/после побайтно совпадают (`arctic` 3 116 701 символов,
+`quarterly` 146 756, `scan` 7 939), т.е. оптимизация не изменила контракт.
+
+Изменения Task 10:
+
+- `crates/unidoc-cli/src/main.rs`: `serde_json::to_writer` + `BufWriter`
+  вместо `serde_json::to_string` (не строится вторая полная JSON-строка в
+  памяти; для stdout сохранён завершающий перевод строки, для `-o` — те же
+  байты; ошибки записи/сериализации остаются `EngineError::Io`/`Json`);
+- `crates/unidoc-engine/src/pdf_pipeline.rs`: удалено мёртвое условие
+  `text_chars >= OCR_MIN_CHARS` в `page_looks_like_scan` (порог
+  `SPARSE_DIGITAL_MIN_TEXT_CHARS` = 16 строго меньше `OCR_MIN_CHARS` = 40;
+  страницы с ≥40 символами отсекаются раньше в маршрутизации);
+- `crates/unidoc-layout/src/ocr_layout.rs`: удалён избыточный алиас
+  `is_colored_light_ink` (используется `is_light_ink`);
+- тесты (`pdf_pipeline.rs`, `cli.rs`, `ocr.rs`, `image_pipeline.rs`) убирают
+  созданные временные каталоги/файлы после проверок;
+- финальные размеры/SHA-256 zip-пакета и документации пересчитываются в
+  Task 11 (раздел 6 выше показывает снимок Task 3).

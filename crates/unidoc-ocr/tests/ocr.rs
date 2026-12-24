@@ -125,6 +125,7 @@ fn missing_models_error_lists_help() {
     assert!(matches!(err, OcrError::MissingModel(_)));
     assert!(err.to_string().contains("fetch_models.py"));
     assert!(resolve_models_dir(Some(&dir)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

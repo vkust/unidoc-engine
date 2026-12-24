@@ -92,17 +92,16 @@ fn max_image_area_ratio(image_boxes: &[BBox], page_area: f64) -> f64 {
 /// digital text of its own, and belongs to a scan document (or has a
 /// near-full-page scan image inside an otherwise digital document). Blank,
 /// short-text/cover/caption born-digital pages and vector-only figure pages
-/// never load OCR models.
+/// never load OCR models. Pages with [`OCR_MIN_CHARS`] or more characters are
+/// already routed to the digital path before this check; the remaining
+/// threshold is [`SPARSE_DIGITAL_MIN_TEXT_CHARS`].
 fn page_looks_like_scan(
     text_chars: usize,
     image_boxes: &[BBox],
     page_area: f64,
     mostly_digital: bool,
 ) -> bool {
-    if text_chars >= OCR_MIN_CHARS
-        || text_chars >= SPARSE_DIGITAL_MIN_TEXT_CHARS
-        || image_boxes.is_empty()
-    {
+    if text_chars >= SPARSE_DIGITAL_MIN_TEXT_CHARS || image_boxes.is_empty() {
         return false;
     }
     let ratio = max_image_area_ratio(image_boxes, page_area);

@@ -50,6 +50,7 @@ fn corrupt_pdf_exits_2_and_scan_without_models_exits_3() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -115,6 +116,7 @@ fn no_ocr_flag_keeps_scan_page_as_image_without_models() {
     assert_eq!(blocks[0]["kind"], "image");
     assert!(blocks[0]["image"]["data_b64"].as_str().is_some());
     assert_eq!(v["pages"][0]["background"], serde_json::Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -140,6 +142,7 @@ fn invalid_dpi_and_unsupported_files_exit_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("error:"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

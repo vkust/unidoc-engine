@@ -128,7 +128,7 @@ fn test_scan_without_models_is_clear_error() {
     let err = parse_pdf(
         &fixture("corpus/05_scan_cyrillic.pdf"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ..ParseOptions::default()
         },
     )
@@ -138,6 +138,7 @@ fn test_scan_without_models_is_clear_error() {
         err.to_string().contains("fetch_models.py")
             || err.to_string().contains("UNIDOC_MODELS_DIR")
     );
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[test]
@@ -215,12 +216,13 @@ fn partial_scan_is_routed_to_ocr() {
     let err = parse_pdf(
         &fixture("partial_scan.pdf"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ..ParseOptions::default()
         },
     )
     .unwrap_err();
     assert!(matches!(err, EngineError::Ocr(_)), "{err:?}");
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[test]
@@ -231,7 +233,7 @@ fn blank_and_short_digital_pages_stay_digital_without_models() {
     let doc = parse_pdf(
         &fixture("sparse_digital_report.pdf"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ..ParseOptions::default()
         },
     )
@@ -252,6 +254,7 @@ fn blank_and_short_digital_pages_stay_digital_without_models() {
         .iter()
         .flat_map(|page| page.blocks.iter())
         .all(|block| block.kind != BlockKind::Image));
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[test]
@@ -343,7 +346,7 @@ fn test_scan_without_ocr_keeps_page_image() {
     let doc = parse_pdf(
         &fixture("corpus/05_scan_cyrillic.pdf"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ocr_enabled: false,
             ..ParseOptions::default()
         },
@@ -371,6 +374,7 @@ fn test_scan_without_ocr_keeps_page_image() {
     );
     assert!(page.background.is_none());
     assert!(page.furniture.is_empty());
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[test]
@@ -420,7 +424,7 @@ fn force_ocr_routes_digital_pages_to_ocr() {
     let doc = parse_pdf(
         &fixture("quarterly-review.pdf"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ocr_enabled: false,
             force_ocr: true,
             ..ParseOptions::default()
@@ -434,6 +438,7 @@ fn force_ocr_routes_digital_pages_to_ocr() {
         assert_eq!(page.blocks[0].kind, BlockKind::Image);
         assert!(page.background.is_none());
     }
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[test]

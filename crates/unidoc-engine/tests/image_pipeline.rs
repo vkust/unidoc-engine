@@ -243,7 +243,7 @@ fn test_image_ocr_without_models_is_clear_error_even_without_text() {
     let err = parse_image(
         &img("alpha.png"),
         &ParseOptions {
-            models_dir: Some(empty),
+            models_dir: Some(empty.clone()),
             ..ParseOptions::default()
         },
     )
@@ -254,6 +254,7 @@ fn test_image_ocr_without_models_is_clear_error_even_without_text() {
         message.contains("fetch_models.py") || message.contains("UNIDOC_MODELS_DIR"),
         "{message}"
     );
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[test]

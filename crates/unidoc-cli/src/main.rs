@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -69,15 +70,33 @@ fn run() -> Result<(), EngineError> {
                 force_ocr,
             };
             let document = parse_file(&file, &opts)?;
-            let json = serde_json::to_string(&document)
-                .map_err(|err| EngineError::Json(format!("cannot serialize JSON: {err}")))?;
+            // Stream the document straight into the writer instead of building
+            // a second full JSON String in memory (large multi-page documents
+            // carry many embedded base64 images/backgrounds).
+            let serialize = |writer: &mut dyn Write| {
+                serde_json::to_writer(writer, &document)
+                    .map_err(|err| EngineError::Json(format!("cannot serialize JSON: {err}")))
+            };
             match output {
                 Some(path) => {
-                    std::fs::write(&path, json.as_bytes()).map_err(|err| {
+                    let file = std::fs::File::create(&path).map_err(|err| {
+                        EngineError::Io(format!("cannot write {}: {err}", path.display()))
+                    })?;
+                    let mut writer = BufWriter::new(file);
+                    serialize(&mut writer)?;
+                    writer.flush().map_err(|err| {
                         EngineError::Io(format!("cannot write {}: {err}", path.display()))
                     })?;
                 }
-                None => println!("{json}"),
+                None => {
+                    let stdout = std::io::stdout();
+                    let mut writer = BufWriter::new(stdout.lock());
+                    serialize(&mut writer)?;
+                    writer
+                        .write_all(b"\n")
+                        .and_then(|()| writer.flush())
+                        .map_err(|err| EngineError::Io(format!("cannot write stdout: {err}")))?;
+                }
             }
             Ok(())
         }

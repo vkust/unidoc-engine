@@ -201,11 +201,6 @@ fn is_light_ink(pixel: &image::Rgb<u8>, background_luma: f64) -> bool {
     max_min_chroma(pixel) > COLOR_CHROMA && max > threshold
 }
 
-/// Ink predicate for colour extraction in an inverted crop.
-fn is_colored_light_ink(pixel: &image::Rgb<u8>, background_luma: f64) -> bool {
-    is_light_ink(pixel, background_luma)
-}
-
 /// Median luma of the crop perimeter: background surrounds glyphs, while
 /// dark text on light paper and light text on dark fills are told apart by
 /// this ring rather than by the whole-crop median (a dense bold glyph can
@@ -416,7 +411,7 @@ fn resolve_crop(image: &RgbImage, pixel_bbox: BBox) -> Option<ResolvedCrop> {
     }
     let light_ink = (iy0..iy1)
         .flat_map(|y| (ix0..ix1).map(move |x| (x, y)))
-        .filter(|&(x, y)| is_colored_light_ink(image.get_pixel(x, y), inner_median))
+        .filter(|&(x, y)| is_light_ink(image.get_pixel(x, y), inner_median))
         .count();
     if light_ink >= MIN_INK_AREA {
         Some(ResolvedCrop {
@@ -521,7 +516,7 @@ fn estimate_ink_color(
         for x in 0..width {
             let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
             let is_ink = if inverted {
-                is_colored_light_ink(pixel, background_luma)
+                is_light_ink(pixel, background_luma)
             } else {
                 is_colored_ink(pixel)
             };
