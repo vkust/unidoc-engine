@@ -70,6 +70,25 @@ def make_styles_fixture() -> tuple[Image.Image, dict[str, object]]:
     return img, meta
 
 
+def make_styles_dark_fixture() -> tuple[Image.Image, dict[str, object]]:
+    """480x220 dark filled image (#1F2937) with light regular/bold/italic/gold lines."""
+    img = Image.new("RGB", (480, 220), (31, 41, 55))
+    draw = ImageDraw.Draw(img)
+    entries = [
+        ("regular", "Regular text", False, False, (255, 255, 255), (10, 10)),
+        ("bold", "Bold text", True, False, (255, 255, 255), (10, 60)),
+        ("italic", "Italic text", False, True, (255, 255, 255), (10, 110)),
+        ("gold", "Gold text", False, False, (255, 215, 0), (10, 160)),
+    ]
+    meta: dict[str, object] = {}
+    for key, text, bold, italic, color, xy in entries:
+        font = _style_font(bold, italic)
+        draw.text(xy, text, font=font, fill=color)
+        meta[key] = [int(v) for v in draw.textbbox(xy, text, font=font)]
+    meta["gold_color"] = "#FFD700"
+    return img, meta
+
+
 def make_ocr_preprocess_fixtures() -> dict[str, Image.Image]:
     """Deterministic scan fixtures for `unidoc_ocr::preprocess`.
 
@@ -226,6 +245,15 @@ def main() -> None:
     styles_json = OUT / "styles.json"
     styles_json.write_text(json.dumps(styles_meta, indent=2) + "\n", encoding="utf-8")
     written.append(f"styles.json ({styles_json.stat().st_size} bytes)")
+
+    # Dark-fill style fixture: white/gold text on a #1F2937 panel.
+    dark_styles_img, dark_styles_meta = make_styles_dark_fixture()
+    save("styles_dark.png", dark_styles_img, format="PNG")
+    dark_styles_json = OUT / "styles_dark.json"
+    dark_styles_json.write_text(
+        json.dumps(dark_styles_meta, indent=2) + "\n", encoding="utf-8"
+    )
+    written.append(f"styles_dark.json ({dark_styles_json.stat().st_size} bytes)")
 
     # Scan preprocessing fixtures: clean upright control, low-DPI text and a
     # skewed/shadowed/noisy page.

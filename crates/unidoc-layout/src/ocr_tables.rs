@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, HashSet};
 use image::{Rgb, RgbImage};
 use unidoc_model::{BBox, Block, BlockKind, Table, TableCell, TextRun};
 
-use crate::ocr_layout::{estimate_line_style, LineStyle, OcrLayoutContext, OcrLineInput};
+use crate::ocr_layout::{
+    estimate_line_style, line_rotation, LineStyle, OcrLayoutContext, OcrLineInput, RectMap,
+};
 
 /// Luma below which a pixel counts as dark ink.
 const INK_LUMA: f64 = 180.0;
@@ -46,6 +48,35 @@ const PAD_MAX: f64 = 12.0;
 /// Default border width in PDF points.
 const DEFAULT_BORDER_WIDTH: f64 = 0.75;
 const FONT_NAME: &str = "Arial";
+/// RU/EN header vocabulary for first-row detection on rule grids.
+const HEADER_TOKENS: &[&str] = &[
+    "фи участ",
+    "образовательн",
+    "руководител",
+    "место",
+    "№",
+    "наименован",
+    "количеств",
+    "кол-во",
+    "сумма",
+    "дата",
+    "итого",
+    "примечан",
+    "подпис",
+    "должност",
+    "таблиц",
+    "table",
+    "name",
+    "qty",
+    "quantity",
+    "amount",
+    "total",
+    "date",
+    "signature",
+    "notes",
+    "description",
+    "value",
+];
 
 /// One table grid detected on a raster image, in pixel coordinates
 /// (top-left origin).
@@ -651,6 +682,22 @@ struct CellContent {
     max_x: f64,
     min_y: f64,
     max_y: f64,
+    /// Dominant vertical text rotation (`0`/`90`/`270`) of the cell's lines.
+    rotation: f64,
+}
+
+fn is_vertical_rotation(rotation: f64) -> bool {
+    (rotation - 90.0).abs() <= 5.0 || (rotation - 270.0).abs() <= 5.0
+}
+
+/// For vertical text the glyph height is across the line's bbox width, not
+/// its (long) reading-direction height.
+fn rotated_font_size(pixel_bbox: BBox, map: &RectMap) -> Option<f64> {
+    let width = pixel_bbox[2] - pixel_bbox[0];
+    if !width.is_finite() || width <= 0.0 || !map.sx.is_finite() || map.sx <= 0.0 {
+        return None;
+    }
+    Some(round1(width * map.sx / 0.9))
 }
 
 fn build_cell_content(
@@ -691,6 +738,7 @@ fn build_cell_content(
         max_x: 0.0,
         min_y: 0.0,
         max_y: 0.0,
+        rotation: 0.0,
     };
     if pieces.is_empty() {
         return empty;
@@ -731,6 +779,7 @@ fn build_cell_content(
     let mut lines_out: Vec<String> = Vec::with_capacity(rows.len());
     let mut runs: Vec<TextRun> = Vec::new();
     let mut styles: Vec<LineStyle> = Vec::with_capacity(pieces.len());
+    let mut rotations: Vec<(f64, usize)> = Vec::new();
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
@@ -760,12 +809,25 @@ fn build_cell_content(
                 });
             }
             let piece = &pieces[position];
-            let bbox = lines[piece.index].bbox;
+            let source_line = &lines[piece.index];
+            let bbox = source_line.bbox;
             min_x = min_x.min(bbox[0]);
             min_y = min_y.min(bbox[1]);
             max_x = max_x.max(bbox[2]);
             max_y = max_y.max(bbox[3]);
-            let style = estimate_line_style(image, bbox, &ctx.map);
+            let rotation = line_rotation(source_line);
+            if rotation != 0.0 {
+                match rotations.iter_mut().find(|(value, _)| *value == rotation) {
+                    Some(entry) => entry.1 += 1,
+                    None => rotations.push((rotation, 1)),
+                }
+            }
+            let mut style = estimate_line_style(image, bbox, &ctx.map);
+            if is_vertical_rotation(rotation) {
+                if let Some(size) = rotated_font_size(bbox, &ctx.map) {
+                    style.font_size = size;
+                }
+            }
             runs.push(TextRun {
                 text: piece.text.clone(),
                 font_name: FONT_NAME.to_string(),
@@ -781,6 +843,14 @@ fn build_cell_content(
     let font_size = round1(median_f64(
         styles.iter().map(|style| style.font_size).collect(),
     ));
+    let mut rotation = 0.0;
+    let mut rotation_count = 0usize;
+    for (value, count) in rotations {
+        if count > rotation_count {
+            rotation = value;
+            rotation_count = count;
+        }
+    }
     CellContent {
         text: lines_out.join("\n"),
         runs,
@@ -791,6 +861,7 @@ fn build_cell_content(
         max_x,
         min_y,
         max_y,
+        rotation,
     }
 }
 
@@ -814,6 +885,7 @@ struct CellEntry {
     left_gap: f64,
     right_gap: f64,
     fill: String,
+    rotation: f64,
 }
 
 fn build_table(
@@ -1007,6 +1079,7 @@ fn build_table(
                 left_gap,
                 right_gap,
                 fill,
+                rotation: content.rotation,
             });
             for (rr, row_covered) in covered.iter_mut().enumerate().take(row_end).skip(row) {
                 for (cc, slot) in row_covered.iter_mut().enumerate().take(col_end).skip(col) {
@@ -1024,11 +1097,15 @@ fn build_table(
     let mut header_rows: HashSet<usize> = HashSet::new();
     if !row_text.is_empty() {
         let first = row_text[0].join(" ").to_lowercase();
-        let hits = ["фи участ", "образовательн", "руководител", "место", "№"]
+        let hits = HEADER_TOKENS
             .iter()
             .filter(|token| first.contains(**token))
             .count();
-        if hits >= 2 || first.contains('№') || grid.row_fills.first().is_some_and(Option::is_some)
+        if hits >= 2
+            || first.contains('№')
+            || first.starts_with("таблица")
+            || first.starts_with("table")
+            || grid.row_fills.first().is_some_and(Option::is_some)
         {
             header_rows.insert(0);
         }
@@ -1109,7 +1186,7 @@ fn build_table(
             pad_right: round2(entry.pad_right),
             pad_top: round2(entry.pad_top),
             pad_bottom: round2(entry.pad_bottom),
-            rotation: 0.0,
+            rotation: entry.rotation,
             runs: entry.runs,
         });
     }

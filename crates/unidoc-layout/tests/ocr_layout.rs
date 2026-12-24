@@ -1,7 +1,7 @@
 use image::RgbImage;
 use std::path::PathBuf;
 use unidoc_layout::ocr_layout::{
-    estimate_line_style, ocr_blocks, OcrLayoutContext, OcrLineInput, RectMap,
+    estimate_line_style, ocr_blocks, ocr_text_lines, OcrLayoutContext, OcrLineInput, RectMap,
 };
 use unidoc_model::BlockKind;
 
@@ -48,6 +48,156 @@ fn estimates_bold_italic_and_blue_from_rendered_text() {
     assert!(italic.italic && !italic.bold);
     let blue = estimate_line_style(&img, bbox("blue"), &map);
     assert_eq!(blue.color, "#1D6FB6");
+}
+
+#[test]
+fn estimates_light_ink_and_styles_on_dark_filled_panel() {
+    let img = image::open(fixture("styles_dark.png")).unwrap().to_rgb8();
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("styles_dark.json")).unwrap())
+            .unwrap();
+    let map = RectMap {
+        sx: 1.0,
+        sy: 1.0,
+        ox: 0.0,
+        oy: 0.0,
+    };
+    let bbox = |key: &str| -> [f64; 4] {
+        let a = meta[key].as_array().unwrap();
+        [
+            a[0].as_f64().unwrap(),
+            a[1].as_f64().unwrap(),
+            a[2].as_f64().unwrap(),
+            a[3].as_f64().unwrap(),
+        ]
+    };
+    let regular = estimate_line_style(&img, bbox("regular"), &map);
+    assert_eq!(regular.color, "#FFFFFF");
+    assert!(!regular.bold && !regular.italic);
+    let bold = estimate_line_style(&img, bbox("bold"), &map);
+    assert_eq!(bold.color, "#FFFFFF");
+    assert!(bold.bold && !bold.italic);
+    let italic = estimate_line_style(&img, bbox("italic"), &map);
+    assert_eq!(italic.color, "#FFFFFF");
+    assert!(!italic.bold && italic.italic);
+    let gold = estimate_line_style(&img, bbox("gold"), &map);
+    assert_eq!(gold.color, "#FFD700");
+    assert!(!gold.bold && !gold.italic);
+
+    // The light ink colour/style flows through line extraction as well.
+    let ctx = OcrLayoutContext {
+        image: &img,
+        page_width: 480.0,
+        page_height: 220.0,
+        map,
+    };
+    let lines = vec![ocr_line("Regular text", bbox("regular"))];
+    let styled = ocr_text_lines(&lines, &ctx);
+    assert_eq!(styled.len(), 1);
+    assert_eq!(styled[0].color, "#FFFFFF");
+    assert_eq!(styled[0].runs[0].color, "#FFFFFF");
+    assert!(styled[0].font_size > 0.0);
+}
+
+#[test]
+fn dark_panel_bbox_covering_the_whole_fill_still_inverts_polarity() {
+    // White page, dark panel [20,20,180,70], white strokes inside it. The
+    // caller passes the panel box, so the padded perimeter is the white page
+    // while the panel interior is dark with light ink.
+    let mut img = RgbImage::from_pixel(200, 90, image::Rgb([255, 255, 255]));
+    fill_rect_color(&mut img, 20, 20, 180, 70, [31, 41, 55]);
+    for x in [40u32, 52, 64, 76] {
+        fill_rect_color(&mut img, x, 32, x + 6, 58, [255, 255, 255]);
+    }
+    let map = RectMap {
+        sx: 1.0,
+        sy: 1.0,
+        ox: 0.0,
+        oy: 0.0,
+    };
+    let style = estimate_line_style(&img, [20.0, 20.0, 180.0, 70.0], &map);
+    assert_eq!(style.color, "#FFFFFF");
+    assert!(style.bold);
+}
+
+#[test]
+fn ocr_body_snap_keeps_12pt_heading_on_10pt_page() {
+    let img = RgbImage::from_pixel(900, 600, image::Rgb([255, 255, 255]));
+    let ctx = OcrLayoutContext {
+        image: &img,
+        page_width: 810.0,
+        page_height: 540.0,
+        map: RectMap {
+            sx: 0.9,
+            sy: 0.9,
+            ox: 0.0,
+            oy: 0.0,
+        },
+    };
+    // 12 px and 10 px boxes at sy=0.9 estimate exactly 12 pt and 10 pt.
+    let lines = vec![
+        ocr_line("Annual Results", [40.0, 40.0, 400.0, 52.0]),
+        ocr_line(
+            "First body line of the paragraph.",
+            [40.0, 80.0, 500.0, 90.0],
+        ),
+        ocr_line(
+            "Second body line continues here.",
+            [40.0, 100.0, 500.0, 110.0],
+        ),
+        ocr_line("Third body line ends it.", [40.0, 120.0, 500.0, 130.0]),
+    ];
+    let text_lines = ocr_text_lines(&lines, &ctx);
+    assert_eq!(text_lines[0].font_size, 12.0);
+    assert!(text_lines[1..].iter().all(|line| line.font_size == 10.0));
+    let blocks = ocr_blocks(&lines, &ctx);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].kind, BlockKind::Heading);
+    assert_eq!(blocks[0].text, "Annual Results");
+    assert_eq!(blocks[0].font_size, 12.0);
+    assert_eq!(blocks[1].kind, BlockKind::Paragraph);
+    assert_eq!(blocks[1].lines.len(), 3);
+    assert!(blocks.iter().all(|block| !block.ocr_line));
+}
+
+#[test]
+fn ocr_body_snap_keeps_bold_heading_size() {
+    let mut img = RgbImage::from_pixel(900, 600, image::Rgb([255, 255, 255]));
+    // Three 4x9 px strokes: area 108, 3x3 erosion 42 -> e1 ~= 0.389 (bold).
+    for x in [42u32, 48, 54] {
+        fill_rect(&mut img, x, 41, x + 4, 50);
+    }
+    let ctx = OcrLayoutContext {
+        image: &img,
+        page_width: 810.0,
+        page_height: 540.0,
+        map: RectMap {
+            sx: 0.9,
+            sy: 0.9,
+            ox: 0.0,
+            oy: 0.0,
+        },
+    };
+    let lines = vec![
+        ocr_line("Bold Subtitle", [40.0, 40.0, 200.0, 51.0]),
+        ocr_line(
+            "Body line one follows the subtitle.",
+            [40.0, 80.0, 500.0, 90.0],
+        ),
+        ocr_line(
+            "Body line two continues the text.",
+            [40.0, 100.0, 500.0, 110.0],
+        ),
+        ocr_line("Body line three ends it.", [40.0, 120.0, 500.0, 130.0]),
+    ];
+    let text_lines = ocr_text_lines(&lines, &ctx);
+    assert!(text_lines[0].bold);
+    assert_eq!(text_lines[0].font_size, 11.0);
+    let blocks = ocr_blocks(&lines, &ctx);
+    assert_eq!(blocks[0].kind, BlockKind::Heading);
+    assert!(blocks[0].bold);
+    assert_eq!(blocks[0].font_size, 11.0);
+    assert!(blocks.iter().all(|block| !block.ocr_line));
 }
 
 #[test]
@@ -115,12 +265,16 @@ fn ocr_reading_order_handles_two_columns() {
     assert_eq!(blocks[1].text, "Right column sentence.");
 }
 
-fn fill_rect(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) {
+fn fill_rect_color(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 3]) {
     for y in y0..y1 {
         for x in x0..x1 {
-            img.put_pixel(x, y, image::Rgb([0, 0, 0]));
+            img.put_pixel(x, y, image::Rgb(color));
         }
     }
+}
+
+fn fill_rect(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) {
+    fill_rect_color(img, x0, y0, x1, y1, [0, 0, 0]);
 }
 
 #[test]

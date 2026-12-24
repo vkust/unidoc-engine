@@ -11,7 +11,9 @@
 use image::RgbImage;
 use unidoc_model::{BBox, Block, TextLine, TextRun};
 
-use crate::blocks::{body_size, classify_lines};
+use crate::blocks::{
+    body_size, classify_lines, looks_like_heading_text, match_list_marker, HEADING_RATIO,
+};
 use crate::columns::reading_order;
 
 /// Font name reported for OCR lines (the rendered font is unknown).
@@ -30,8 +32,10 @@ const MERGE_GAP_RATIO: f64 = 0.8;
 /// line sizes are snapped to the body size. Detection box heights (and thus
 /// height-derived size estimates) of same-font lines vary by up to ~15%;
 /// without snapping, paragraph grouping splits at random lines and reading
-/// order puts the orphaned line after the whole paragraph. Headings are
-/// larger than this band or bold.
+/// order puts the orphaned line after the whole paragraph. Heading candidates
+/// (bold, list/heading markers, text context or size above
+/// [`HEADING_RATIO`]) are never snapped: a 12 pt heading on a 10 pt page sits
+/// inside this band and would otherwise be demoted to body text.
 const BODY_SIZE_SNAP_TOLERANCE: f64 = 0.25;
 
 /// Luma below which a pixel counts as dark ink (same threshold as
@@ -42,6 +46,20 @@ const INK_LUMA: f64 = 165.0;
 const COLOR_INK_LUMA: f64 = 235.0;
 /// Minimum channel spread for a bright pixel to count as coloured ink.
 const COLOR_CHROMA: f64 = 60.0;
+/// Median luma of the crop border below which the crop is a dark filled
+/// background with light ink (for example a white-on-dark table header).
+const DARK_BACKGROUND_LUMA: f64 = 96.0;
+/// Luma difference above the crop background required for light ink on a
+/// dark fill. Mirrors the 90-unit contrast of [`INK_LUMA`] on white paper.
+const LIGHT_INK_CONTRAST: f64 = 90.0;
+/// Tolerance used when snapping an OCR line angle to a table rotation.
+const ROTATION_SNAP_TOLERANCE: f64 = 25.0;
+/// Minimum vertical gap, relative to the larger adjacent line size, that a
+/// heading candidate must keep from every line in its column before its
+/// measured font size is preserved. Lines inside a paragraph sit closer
+/// (or even overlap after skew/bbox noise); snapping their noisy sizes keeps
+/// paragraph grouping stable.
+const HEADING_ISOLATION_GAP: f64 = 0.10;
 /// Ink pixels needed before the crop is treated as containing glyphs.
 const MIN_INK_AREA: usize = 20;
 /// Default 3×3 erosion ratio above which strokes are bold when no page
@@ -159,6 +177,54 @@ fn is_colored_ink(pixel: &image::Rgb<u8>) -> bool {
     f64::from(max - min) > COLOR_CHROMA && pixel_luma(pixel) < COLOR_INK_LUMA
 }
 
+fn max_min_chroma(pixel: &image::Rgb<u8>) -> f64 {
+    let max = pixel[0].max(pixel[1]).max(pixel[2]);
+    let min = pixel[0].min(pixel[1]).min(pixel[2]);
+    f64::from(max - min)
+}
+
+/// Light-ink predicate for an inverted crop: pixels clearly brighter than the
+/// dark fill, including saturated light strokes (for example red/yellow on
+/// black) whose luma alone is low.
+fn is_light_ink(pixel: &image::Rgb<u8>, background_luma: f64) -> bool {
+    let threshold = background_luma + LIGHT_INK_CONTRAST;
+    if pixel_luma(pixel) > threshold {
+        return true;
+    }
+    let max = f64::from(pixel[0].max(pixel[1]).max(pixel[2]));
+    max_min_chroma(pixel) > COLOR_CHROMA && max > threshold
+}
+
+/// Ink predicate for colour extraction in an inverted crop.
+fn is_colored_light_ink(pixel: &image::Rgb<u8>, background_luma: f64) -> bool {
+    is_light_ink(pixel, background_luma)
+}
+
+/// Median luma of the crop perimeter: background surrounds glyphs, while
+/// dark text on light paper and light text on dark fills are told apart by
+/// this ring rather than by the whole-crop median (a dense bold glyph can
+/// cover most of a tight bbox even on white paper).
+fn crop_background_luma(image: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> f64 {
+    let mut values: Vec<f64> = Vec::new();
+    for x in x0..x1 {
+        values.push(pixel_luma(image.get_pixel(x, y0)));
+        if y1 - 1 != y0 {
+            values.push(pixel_luma(image.get_pixel(x, y1 - 1)));
+        }
+    }
+    for y in (y0 + 1)..(y1.saturating_sub(1)) {
+        values.push(pixel_luma(image.get_pixel(x0, y)));
+        if x1 - 1 != x0 {
+            values.push(pixel_luma(image.get_pixel(x1 - 1, y)));
+        }
+    }
+    if values.is_empty() {
+        return 255.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    values[values.len() / 2]
+}
+
 /// Clamped crop of `pixel_bbox` padded by [`CROP_PAD`] (as in `_style_stats`).
 fn crop_bounds(image: &RgbImage, pixel_bbox: BBox) -> Option<(u32, u32, u32, u32)> {
     if pixel_bbox.iter().any(|value| !value.is_finite()) {
@@ -246,18 +312,126 @@ fn best_shear(mask: &[bool], width: usize, height: usize) -> f64 {
 
 /// Ink mask and erosion measurement of one OCR line crop.
 struct CropStats {
+    bounds: (u32, u32, u32, u32),
     width: usize,
     height: usize,
     mask: Vec<bool>,
     ink_area: usize,
     /// 3×3 erosion ratio (`e1`); only measured for area >= [`BOLD_MIN_AREA`].
     e1: Option<f64>,
+    /// True when the crop is light ink on a dark filled background.
+    inverted: bool,
+    background_luma: f64,
+}
+
+/// Clamp an unpadded pixel bbox to the image, returning `None` when empty.
+fn clamped_bounds(image: &RgbImage, pixel_bbox: BBox) -> Option<(u32, u32, u32, u32)> {
+    if pixel_bbox.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let (width, height) = image.dimensions();
+    let clamp = |value: f64, limit: u32| -> u32 {
+        (value.round() as i64).clamp(0, i64::from(limit)) as u32
+    };
+    let x0 = clamp(pixel_bbox[0], width);
+    let y0 = clamp(pixel_bbox[1], height);
+    let x1 = clamp(pixel_bbox[2], width);
+    let y1 = clamp(pixel_bbox[3], height);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// Effective crop rectangle, background luma and ink polarity of one line.
+struct ResolvedCrop {
+    bounds: (u32, u32, u32, u32),
+    background_luma: f64,
+    inverted: bool,
+}
+
+/// Resolve crop bounds, background luma and polarity for one OCR line crop.
+///
+/// Normally the padded perimeter is the background. If a caller box covers
+/// the whole dark filled cell (so the padded perimeter sees the white page
+/// outside), fall back to the unpadded box when it is dominantly dark and
+/// contains light ink strokes; measurement then stays inside that box so the
+/// outer white page is not mistaken for light ink.
+fn resolve_crop(image: &RgbImage, pixel_bbox: BBox) -> Option<ResolvedCrop> {
+    let padded = crop_bounds(image, pixel_bbox)?;
+    let outer = crop_background_luma(image, padded.0, padded.1, padded.2, padded.3);
+    if outer < DARK_BACKGROUND_LUMA {
+        return Some(ResolvedCrop {
+            bounds: padded,
+            background_luma: outer,
+            inverted: true,
+        });
+    }
+    let normal = || ResolvedCrop {
+        bounds: padded,
+        background_luma: outer,
+        inverted: false,
+    };
+    let inner = clamped_bounds(image, pixel_bbox);
+    let (ix0, iy0, ix1, iy1) = inner?;
+    if (ix1 - ix0) < 2 || (iy1 - iy0) < 2 {
+        return Some(normal());
+    }
+    // Quick subsampled rejection: an unpadded box covering a dark fill with
+    // light text is mostly dark; ordinary dark text on light paper is not.
+    let stride = ((((ix1 - ix0) as u64 * (iy1 - iy0) as u64).max(1) as f64) / 1024.0)
+        .sqrt()
+        .ceil()
+        .max(1.0) as u32;
+    let mut sampled = 0usize;
+    let mut dark_sampled = 0usize;
+    for y in (iy0..iy1).step_by(stride as usize) {
+        for x in (ix0..ix1).step_by(stride as usize) {
+            sampled += 1;
+            if pixel_luma(image.get_pixel(x, y)) < DARK_BACKGROUND_LUMA {
+                dark_sampled += 1;
+            }
+        }
+    }
+    if sampled == 0 || dark_sampled * 2 <= sampled {
+        return Some(normal());
+    }
+    let mut lumas: Vec<f64> = Vec::new();
+    for y in iy0..iy1 {
+        for x in ix0..ix1 {
+            lumas.push(pixel_luma(image.get_pixel(x, y)));
+        }
+    }
+    if lumas.is_empty() {
+        return Some(normal());
+    }
+    let mid = lumas.len() / 2;
+    lumas.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let inner_median = lumas[mid];
+    if inner_median >= DARK_BACKGROUND_LUMA {
+        return Some(normal());
+    }
+    let light_ink = (iy0..iy1)
+        .flat_map(|y| (ix0..ix1).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_colored_light_ink(image.get_pixel(x, y), inner_median))
+        .count();
+    if light_ink >= MIN_INK_AREA {
+        Some(ResolvedCrop {
+            bounds: (ix0, iy0, ix1, iy1),
+            background_luma: inner_median,
+            inverted: true,
+        })
+    } else {
+        Some(normal())
+    }
 }
 
 /// Binarise the padded crop and measure its erosion ratio (port of the
 /// `mask`/`area`/`eroded`/`e1` part of `_style_stats`).
 fn measure_crop(image: &RgbImage, pixel_bbox: BBox) -> Option<CropStats> {
-    let (x0, y0, x1, y1) = crop_bounds(image, pixel_bbox)?;
+    let ResolvedCrop {
+        bounds,
+        background_luma,
+        inverted,
+    } = resolve_crop(image, pixel_bbox)?;
+    let (x0, y0, x1, y1) = bounds;
     let width = (x1 - x0) as usize;
     let height = (y1 - y0) as usize;
     let mut mask = vec![false; width * height];
@@ -265,7 +439,12 @@ fn measure_crop(image: &RgbImage, pixel_bbox: BBox) -> Option<CropStats> {
     for y in 0..height {
         for x in 0..width {
             let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
-            if is_dark_ink(pixel) {
+            let ink = if inverted {
+                is_light_ink(pixel, background_luma)
+            } else {
+                is_dark_ink(pixel)
+            };
+            if ink {
                 mask[y * width + x] = true;
                 ink_area += 1;
             }
@@ -277,11 +456,14 @@ fn measure_crop(image: &RgbImage, pixel_bbox: BBox) -> Option<CropStats> {
         None
     };
     Some(CropStats {
+        bounds,
         width,
         height,
         mask,
         ink_area,
         e1,
+        inverted,
+        background_luma,
     })
 }
 
@@ -309,24 +491,40 @@ fn median_u8(values: &mut [u8]) -> u8 {
     values[values.len() / 2]
 }
 
-/// Median RGB of the darkest ink pixels: anti-aliased edges fade towards the
-/// background, while glyph cores keep the original fill colour. Returns
-/// `None` when the crop has no ink at all.
-fn estimate_ink_color(image: &RgbImage, pixel_bbox: BBox) -> Option<String> {
-    let (x0, y0, x1, y1) = crop_bounds(image, pixel_bbox)?;
+/// Median RGB of the glyph-core ink pixels: anti-aliased edges fade towards
+/// the background, while glyph cores keep the original fill colour. For a
+/// normal light crop the darkest pixels are the core; on a dark fill the
+/// brightest pixels are the light core. Grey cores map to `#000000` and
+/// `#FFFFFF` respectively. Returns `None` when the crop has no ink at all.
+fn estimate_ink_color(
+    image: &RgbImage,
+    bounds: (u32, u32, u32, u32),
+    background_luma: f64,
+    inverted: bool,
+) -> Option<String> {
+    let (x0, y0, x1, y1) = bounds;
     let width = (x1 - x0) as usize;
     let height = (y1 - y0) as usize;
     let mut pixels: Vec<(f64, [u8; 3])> = Vec::new();
-    let mut min_luma = f64::INFINITY;
+    let mut extreme_luma = if inverted {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
     for y in 0..height {
         for x in 0..width {
             let pixel = image.get_pixel(x0 + x as u32, y0 + y as u32);
-            if !is_colored_ink(pixel) {
+            let is_ink = if inverted {
+                is_colored_light_ink(pixel, background_luma)
+            } else {
+                is_colored_ink(pixel)
+            };
+            if !is_ink {
                 continue;
             }
             let luma = pixel_luma(pixel);
-            if luma < min_luma {
-                min_luma = luma;
+            if (inverted && luma > extreme_luma) || (!inverted && luma < extreme_luma) {
+                extreme_luma = luma;
             }
             pixels.push((luma, [pixel[0], pixel[1], pixel[2]]));
         }
@@ -338,7 +536,12 @@ fn estimate_ink_color(image: &RgbImage, pixel_bbox: BBox) -> Option<String> {
     let mut greens: Vec<u8> = Vec::new();
     let mut blues: Vec<u8> = Vec::new();
     for (luma, rgb) in pixels {
-        if luma <= min_luma + 12.0 {
+        let core = if inverted {
+            luma >= extreme_luma - 12.0
+        } else {
+            luma <= extreme_luma + 12.0
+        };
+        if core {
             reds.push(rgb[0]);
             greens.push(rgb[1]);
             blues.push(rgb[2]);
@@ -352,7 +555,11 @@ fn estimate_ink_color(image: &RgbImage, pixel_bbox: BBox) -> Option<String> {
     let b = i32::from(median_u8(&mut blues));
     let spread = r.max(g).max(b) - r.min(g).min(b);
     Some(if spread <= GRAY_CHROMA {
-        "#000000".to_string()
+        if inverted {
+            "#FFFFFF".to_string()
+        } else {
+            "#000000".to_string()
+        }
     } else {
         format!("#{r:02X}{g:02X}{b:02X}")
     })
@@ -375,7 +582,9 @@ fn build_line_style(
     let Some(stats) = stats else {
         return style;
     };
-    if let Some(color) = estimate_ink_color(image, pixel_bbox) {
+    let inverted = stats.inverted;
+    let background_luma = stats.background_luma;
+    if let Some(color) = estimate_ink_color(image, stats.bounds, background_luma, inverted) {
         style.color = color;
     }
     if stats.ink_area < MIN_INK_AREA {
@@ -542,6 +751,103 @@ pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
     merged
 }
 
+/// True when `lines[index]` is vertically separated from every line that
+/// overlaps it horizontally (lines of other columns are ignored).
+fn vertically_isolated(lines: &[TextLine], index: usize) -> bool {
+    let Some(line) = lines.get(index) else {
+        return false;
+    };
+    let [x0, top, x1, bottom] = line.bbox;
+    if ![x0, top, x1, bottom].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    for (other_index, other) in lines.iter().enumerate() {
+        if other_index == index {
+            continue;
+        }
+        let [ox0, otop, ox1, obottom] = other.bbox;
+        if ![ox0, otop, ox1, obottom]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            continue;
+        }
+        let horizontal_overlap = x1.min(ox1) - x0.max(ox0);
+        if horizontal_overlap <= 0.0 {
+            continue;
+        }
+        let gap = (top - obottom).max(otop - bottom);
+        let scale = line.font_size.abs().max(other.font_size.abs()).max(1.0);
+        if gap < HEADING_ISOLATION_GAP * scale {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when this OCR line is an isolated heading candidate and snapping its
+/// font size to the body size would demote it: isolated lines identified by a
+/// sufficient size ratio, bold strokes, a list/heading marker or
+/// heading-shaped text keep their measured size. Tightly stacked paragraph
+/// lines (even noisy tall or falsely bold ones) stay in the snap band.
+fn preserves_heading_size(lines: &[TextLine], index: usize, body: f64) -> bool {
+    let Some(line) = lines.get(index) else {
+        return false;
+    };
+    if body <= 0.0 {
+        return false;
+    }
+    let runs_bold = !line.runs.is_empty()
+        && line
+            .runs
+            .iter()
+            .filter(|run| !run.text.trim().is_empty())
+            .all(|run| run.bold);
+    let heading_signal = line.font_size >= body * HEADING_RATIO
+        || line.bold
+        || runs_bold
+        || looks_like_heading_text(&line.text)
+        || match_list_marker(&line.text).is_some();
+    heading_signal && vertically_isolated(lines, index)
+}
+
+/// Snap an OCR line's orientation to the table-cell rotation convention:
+/// 0 for horizontal, 90 bottom-to-top, 270 top-to-bottom (180 upside down).
+///
+/// [`OcrLineInput::angle`] is the clockwise rotation applied to make the line
+/// horizontal; it matches the vector-table rotation sign. When it is absent
+/// or only deskew noise, the upright-quad top edge ([`OcrLineInput::quad`])
+/// gives the same rotation. Small deskew angles snap to 0.
+pub(crate) fn line_rotation(line: &OcrLineInput) -> f64 {
+    let snap = |degrees: f64| -> f64 {
+        if !degrees.is_finite() {
+            return 0.0;
+        }
+        let normalized = degrees.rem_euclid(360.0);
+        let nearest = ((normalized / 90.0).round() * 90.0).rem_euclid(360.0);
+        if (normalized - nearest).abs() <= ROTATION_SNAP_TOLERANCE {
+            nearest
+        } else {
+            0.0
+        }
+    };
+    if line.angle.is_finite() {
+        let from_angle = snap(f64::from(line.angle));
+        if from_angle != 0.0 {
+            return from_angle;
+        }
+    }
+    let [p0, p1, ..] = line.quad;
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    if !dx.is_finite() || !dy.is_finite() || (dx.abs() < 1e-6 && dy.abs() < 1e-6) {
+        return 0.0;
+    }
+    // Image y grows downward: a 90° bottom-to-top line has its top edge
+    // pointing upward, hence `-dy` for the clockwise angle.
+    snap((-dy).atan2(dx).to_degrees())
+}
+
 /// Measure and map OCR text lines into styled page-space [`TextLine`]s.
 ///
 /// Boxes of one visual line are merged first ([`merge_ocr_lines`]). Each line
@@ -589,7 +895,11 @@ pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec
     }
     let body = body_size(&text_lines);
     if body > 0.0 {
-        for line in &mut text_lines {
+        for index in 0..text_lines.len() {
+            if preserves_heading_size(&text_lines, index, body) {
+                continue;
+            }
+            let line = &mut text_lines[index];
             if (line.font_size - body).abs() <= body * BODY_SIZE_SNAP_TOLERANCE {
                 line.font_size = body;
                 for run in &mut line.runs {

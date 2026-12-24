@@ -374,6 +374,29 @@ fn test_scan_without_ocr_keeps_page_image() {
 }
 
 #[test]
+fn furniture_only_scan_page_falls_back_to_full_page_image() {
+    if !models_ready() {
+        eprintln!("skip: models not set");
+        return;
+    }
+    let doc = parse_pdf(&fixture("scan_page_number.pdf"), &ParseOptions::default()).unwrap();
+    assert!(doc.scanned);
+    assert_eq!(doc.pages.len(), 1);
+    let page = &doc.pages[0];
+    assert_eq!(page.blocks.len(), 1, "blocks={:?}", page.blocks);
+    assert_eq!(page.blocks[0].kind, BlockKind::Image);
+    assert_eq!(page.blocks[0].bbox, [0.0, 0.0, page.width, page.height]);
+    let asset = page.blocks[0].image.as_ref().unwrap();
+    assert!(asset.width > 1000 && asset.height > 1400);
+    assert!(page.background.is_none());
+    assert!(
+        page.furniture.iter().any(|block| block.text.contains("12")),
+        "OCR page number should be kept as furniture: {:?}",
+        page.furniture
+    );
+}
+
+#[test]
 fn force_ocr_routes_digital_pages_to_ocr() {
     let empty = std::env::temp_dir().join("unidoc-empty-models-force-ocr-task12");
     let _ = std::fs::remove_dir_all(&empty);

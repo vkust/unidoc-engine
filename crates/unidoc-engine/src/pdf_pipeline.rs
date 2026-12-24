@@ -332,18 +332,14 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                     .expect("OCR pages are collected in page order");
                 let lines = ocr_cleaned_iter.next().unwrap_or_default();
                 let furniture = ocr_furniture_iter.next().unwrap_or_default();
-                let mut blocks = classify_lines(&lines, ocr.width, ocr.height);
-                blocks.extend(ocr.tables);
-                blocks.extend(ocr.image_blocks);
-                let blocks = reading_order(blocks, ocr.width);
-                pages.push(Page {
-                    number: index + 1,
-                    width: ocr.width,
-                    height: ocr.height,
-                    blocks,
-                    furniture,
-                    background: None,
-                });
+                let fallback_width = ocr.width;
+                let fallback_height = ocr.height;
+                let page = finish_ocr_page(index, ocr, lines, furniture, || {
+                    let dpi = effective_ocr_dpi(fallback_width, fallback_height, opts.ocr_dpi);
+                    let rendered = pdf.render(index, dpi).map_err(map_pdf_error)?;
+                    page_image_block(&rendered, fallback_width, fallback_height)
+                })?;
+                pages.push(page);
             }
         }
     }
@@ -353,6 +349,39 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
     document.scanned = scanned;
     document.pages = pages;
     Ok(document)
+}
+
+/// Assemble one OCR page after cross-page furniture removal.
+///
+/// If OCR recognized lines but `separate_furniture` moved all of them to the
+/// page furniture (a page whose only text is a page number or running
+/// header), no blocks remain; keep the scanned page as a full-page raster
+/// image instead of emitting an empty page, matching the no-text OCR
+/// fallback in [`parse_ocr_page`].
+fn finish_ocr_page(
+    index: usize,
+    ocr: OcrPage,
+    lines: Vec<TextLine>,
+    furniture: Vec<Block>,
+    fallback_image: impl FnOnce() -> Result<Block, EngineError>,
+) -> Result<Page, EngineError> {
+    let width = ocr.width;
+    let height = ocr.height;
+    let mut blocks = classify_lines(&lines, width, height);
+    blocks.extend(ocr.tables);
+    blocks.extend(ocr.image_blocks);
+    let mut blocks = reading_order(blocks, width);
+    if blocks.is_empty() {
+        blocks.push(fallback_image()?);
+    }
+    Ok(Page {
+        number: index + 1,
+        width,
+        height,
+        blocks,
+        furniture,
+        background: None,
+    })
 }
 
 fn parse_ocr_page(
@@ -995,6 +1024,110 @@ mod tests {
         assert!(starts_like_caption("Figure 3. Example"));
         let body = make_block([310.0, 110.0, 500.0, 140.0], "body text");
         assert!(keep_block_outside_figures(&body, &figure));
+    }
+
+    #[test]
+    fn furniture_only_ocr_page_falls_back_to_full_page_image() {
+        let page_number = TextLine {
+            text: "12".to_string(),
+            bbox: [280.0, 800.0, 310.0, 814.0],
+            font_size: 10.0,
+            font_name: "Arial".to_string(),
+            ..TextLine::default()
+        };
+        let (cleaned, furniture) = separate_furniture(vec![vec![page_number]], &[842.0]);
+        assert!(cleaned[0].is_empty());
+        assert_eq!(furniture[0].len(), 1);
+        let ocr = OcrPage {
+            width: 595.0,
+            height: 842.0,
+            lines: Vec::new(),
+            tables: Vec::new(),
+            image_blocks: Vec::new(),
+        };
+        let mut fallback = Block::new(BlockKind::Image, [0.0, 0.0, 595.0, 842.0]);
+        fallback.image = Some(ImageAsset {
+            data: vec![1, 2, 3],
+            ext: "png".to_string(),
+            width: 1,
+            height: 1,
+        });
+        let page = finish_ocr_page(2, ocr, cleaned[0].clone(), furniture[0].clone(), || {
+            Ok(fallback)
+        })
+        .unwrap();
+        assert_eq!(page.number, 3);
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].kind, BlockKind::Image);
+        assert_eq!(page.blocks[0].bbox, [0.0, 0.0, 595.0, 842.0]);
+        assert!(page.blocks[0].image.is_some());
+        assert!(page.background.is_none());
+        assert_eq!(page.furniture.len(), 1);
+        assert_eq!(page.furniture[0].text, "12");
+    }
+
+    #[test]
+    fn ocr_page_with_body_text_does_not_use_image_fallback() {
+        let line = TextLine {
+            text: "Body text".to_string(),
+            bbox: [50.0, 100.0, 200.0, 114.0],
+            font_size: 10.0,
+            font_name: "Arial".to_string(),
+            ..TextLine::default()
+        };
+        let ocr = OcrPage {
+            width: 595.0,
+            height: 842.0,
+            lines: Vec::new(),
+            tables: Vec::new(),
+            image_blocks: Vec::new(),
+        };
+        let page = finish_ocr_page(
+            0,
+            ocr,
+            vec![line],
+            Vec::new(),
+            || -> Result<Block, EngineError> {
+                panic!("fallback must not render when OCR text remains")
+            },
+        )
+        .unwrap();
+        assert_eq!(page.blocks.len(), 1);
+        assert!(page.blocks[0].text.contains("Body text"));
+        assert!(page
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::Image));
+    }
+
+    #[test]
+    fn ocr_page_with_existing_image_fallback_is_not_rerendered() {
+        let mut existing = Block::new(BlockKind::Image, [0.0, 0.0, 595.0, 842.0]);
+        existing.image = Some(ImageAsset {
+            data: vec![9],
+            ext: "png".to_string(),
+            width: 1,
+            height: 1,
+        });
+        let ocr = OcrPage {
+            width: 595.0,
+            height: 842.0,
+            lines: Vec::new(),
+            tables: Vec::new(),
+            image_blocks: vec![existing],
+        };
+        let page = finish_ocr_page(
+            0,
+            ocr,
+            Vec::new(),
+            Vec::new(),
+            || -> Result<Block, EngineError> {
+                panic!("an existing page-image fallback must not be rendered twice")
+            },
+        )
+        .unwrap();
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].kind, BlockKind::Image);
     }
 
     #[test]

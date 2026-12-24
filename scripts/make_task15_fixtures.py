@@ -11,7 +11,10 @@ Creates:
   covering ~54% of the page (must be routed to OCR);
 - `tests/fixtures/digital_with_partial_figure.pdf`: page 1 digital text, page 2
   partial-page figure in an otherwise digital document (figure page must stay
-  digital and become an image block).
+  digital and become an image block);
+- `tests/fixtures/scan_page_number.pdf`: full-page raster scan whose only text
+  is a bottom-edge page number (`Page 12`) that OCR furniture removal strips,
+  so the pipeline must fall back to a full-page image block.
 
 The generated files are committed so Rust tests never need Python:
 
@@ -20,6 +23,8 @@ The generated files are committed so Rust tests never need Python:
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 from reportlab.pdfgen import canvas
@@ -124,6 +129,48 @@ def make_digital_with_partial_figure() -> None:
     pdf.save()
 
 
+def make_scan_page_number() -> None:
+    """Full-page raster with only a bottom-edge page number as text."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = 1654, 2339
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    candidates = [
+        Path(r"C:\Windows\Fonts\arial.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
+    ]
+    font_path = next(path for path in candidates if path.exists())
+    font = ImageFont.truetype(str(font_path), 44)
+    text = "Page 12"
+    bbox = draw.textbbox((0, 0), text, font=font)
+    draw.text(
+        ((width - (bbox[2] - bbox[0])) // 2, height - 140),
+        text,
+        font=font,
+        fill=(0, 0, 0),
+    )
+    image_path = Path(tempfile.gettempdir()) / f"unidoc-scan-page-number-{os.getpid()}.png"
+    img.save(image_path)
+    try:
+        path = FIXTURES / "scan_page_number.pdf"
+        pdf = canvas.Canvas(str(path), pagesize=(PAGE_W, PAGE_H))
+        pdf.drawImage(
+            str(image_path),
+            0,
+            0,
+            width=PAGE_W,
+            height=PAGE_H,
+            preserveAspectRatio=False,
+            mask=None,
+        )
+        pdf.showPage()
+        pdf.save()
+    finally:
+        image_path.unlink(missing_ok=True)
+
+
 def main() -> None:
     if not PNG.exists():
         raise SystemExit(f"missing {PNG}; run scripts/make_task12_fixtures.py first")
@@ -131,8 +178,10 @@ def main() -> None:
     make_partial_scan()
     make_digital_with_partial_figure()
     make_sparse_digital_report()
+    make_scan_page_number()
     print(
-        "wrote full_page_image_text.pdf, partial_scan.pdf, digital_with_partial_figure.pdf, sparse_digital_report.pdf"
+        "wrote full_page_image_text.pdf, partial_scan.pdf, digital_with_partial_figure.pdf, "
+        "sparse_digital_report.pdf, scan_page_number.pdf"
     )
 
 

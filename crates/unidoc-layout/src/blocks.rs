@@ -297,6 +297,29 @@ fn contains_initial(text: &str) -> bool {
     false
 }
 
+/// True when the text alone signals a heading: a numbered subsection (`2.1`),
+/// a `ГЛАВА`/`CHAPTER` prefix, a standard section word or a multi-word ALL
+/// CAPS line without initials. Used to keep heading font sizes out of the OCR
+/// body-size snap.
+pub(crate) fn looks_like_heading_text(text: &str) -> bool {
+    let stripped = normalize_ws(text);
+    if stripped.is_empty() {
+        return false;
+    }
+    if subsection_dots(&stripped).is_some() || starts_with_chapter_word(&stripped) {
+        return true;
+    }
+    let upper = stripped.to_uppercase();
+    if HEADING_ONE_WORDS.contains(&upper.as_str()) {
+        return true;
+    }
+    stripped == upper
+        && stripped.chars().any(char::is_alphabetic)
+        && stripped.chars().count() >= 16
+        && stripped.split_whitespace().count() >= 2
+        && !contains_initial(&stripped)
+}
+
 /// Classify a heading text into a 1-based heading level.
 ///
 /// Port of `ingest.py::_heading_level`: subsections `2.1 ...` use `1 + dots`
