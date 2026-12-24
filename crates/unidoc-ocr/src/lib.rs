@@ -11,6 +11,8 @@
 //! size and SHA-256 in `models/manifest.json` and fetched with
 //! `scripts/fetch_models.py`.
 
+#![forbid(unsafe_code)]
+
 mod classify;
 mod detect;
 mod image_input;

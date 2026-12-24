@@ -5,56 +5,9 @@
 //! vertically using the page height before it leaves this module.
 
 use pdfium_render::prelude::{PdfFontWeight, PdfPage, PdfPageTextChar};
-use unidoc_model::{BBox, TextRun};
+use unidoc_types::PdfChar;
 
 use crate::PdfError;
-
-/// A single Unicode character from the page's text layer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PdfChar {
-    /// The character itself as a UTF-8 string (one Unicode scalar).
-    pub text: String,
-    /// Bounding box `[x0, top, x1, bottom]` in PDF points, top-left origin.
-    pub bbox: BBox,
-    /// Font name as reported by PDFium (e.g. `Helvetica-Bold`).
-    pub font_name: String,
-    /// Font size in PDF points.
-    pub font_size: f64,
-    /// True when the font is bold.
-    pub bold: bool,
-    /// True when the font is italic/oblique.
-    pub italic: bool,
-    /// Underline state. PDFium's text API does not expose underlines, so this
-    /// is always `false` for now; underlines are separate vector paths.
-    pub underline: bool,
-    /// Fill colour as `#RRGGBB` (uppercase hex); black when unavailable.
-    pub color: String,
-    /// True when the character's text matrix is rotated away from horizontal
-    /// (for example a vertical margin stamp or a rotated table header). Such
-    /// glyphs are kept for table cell extraction but must not join horizontal
-    /// text lines.
-    pub rotated: bool,
-}
-
-impl From<PdfChar> for TextRun {
-    fn from(ch: PdfChar) -> Self {
-        TextRun {
-            text: ch.text,
-            font_name: ch.font_name,
-            font_size: ch.font_size,
-            bold: ch.bold,
-            italic: ch.italic,
-            underline: ch.underline,
-            color: ch.color,
-        }
-    }
-}
-
-impl From<&PdfChar> for TextRun {
-    fn from(ch: &PdfChar) -> Self {
-        ch.clone().into()
-    }
-}
 
 /// Extract all characters of `page` in PDFium content-stream order.
 pub(crate) fn extract_chars(
@@ -217,28 +170,5 @@ mod tests {
         for name in ["Helvetica", "ArialMT", "ZapfDingbats", "Times-Roman", ""] {
             assert!(!font_name_is_italic(name), "{name} should not be italic");
         }
-    }
-
-    #[test]
-    fn pdf_char_converts_to_text_run() {
-        let ch = PdfChar {
-            text: "A".to_string(),
-            bbox: [10.0, 20.0, 30.0, 40.0],
-            font_name: "Helvetica-Bold".to_string(),
-            font_size: 12.0,
-            bold: true,
-            italic: false,
-            underline: false,
-            color: "#112233".to_string(),
-            rotated: false,
-        };
-        let run: TextRun = ch.into();
-        assert_eq!(run.text, "A");
-        assert_eq!(run.font_name, "Helvetica-Bold");
-        assert_eq!(run.font_size, 12.0);
-        assert!(run.bold);
-        assert!(!run.italic);
-        assert!(!run.underline);
-        assert_eq!(run.color, "#112233");
     }
 }

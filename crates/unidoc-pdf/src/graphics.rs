@@ -12,34 +12,9 @@ use pdfium_render::prelude::{
     PdfPagePathObject, PdfPathFillMode, PdfPathSegmentType, PdfPathSegments,
 };
 use unidoc_model::BBox;
+use unidoc_types::{GraphicKind, GraphicPrimitive};
 
 use crate::PdfError;
-
-/// Shape of a single vector primitive extracted from a PDF page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphicKind {
-    /// A straight line segment.
-    Line,
-    /// A closed axis-aligned rectangle.
-    Rect,
-    /// A curved (cubic Bézier) segment.
-    Curve,
-}
-
-/// A vector primitive in page coordinates.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GraphicPrimitive {
-    /// Shape of the primitive.
-    pub kind: GraphicKind,
-    /// Bounding box `[x0, top, x1, bottom]` in PDF points, top-left origin.
-    pub bbox: BBox,
-    /// Stroke colour as `#RRGGBB`, or empty when the primitive is not stroked.
-    pub stroke_color: String,
-    /// Fill colour as `#RRGGBB`, or empty when the primitive is not filled.
-    pub fill_color: String,
-    /// Stroke width in PDF points; `0.0` when the primitive is not stroked.
-    pub stroke_width: f64,
-}
 
 const EPSILON: f64 = 0.01;
 

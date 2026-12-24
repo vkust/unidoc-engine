@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use unidoc_layout::tables::extract_vector_tables;
 use unidoc_model::BlockKind;
-use unidoc_pdf::{GraphicKind, GraphicPrimitive, PdfChar, PdfDoc};
+use unidoc_pdf::PdfDoc;
+use unidoc_types::{GraphicKind, GraphicPrimitive, PdfChar};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

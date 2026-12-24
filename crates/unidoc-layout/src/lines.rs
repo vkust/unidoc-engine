@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use unidoc_model::{BBox, TextLine, TextRun};
-use unidoc_pdf::PdfChar;
+use unidoc_types::PdfChar;
 
 /// Fallback split threshold (when a page has no detected column gutter):
 /// split rows at gaps wider than this many font sizes / points (the original

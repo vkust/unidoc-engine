@@ -8,6 +8,26 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 #[test]
+fn shared_extraction_types_are_publicly_reexported() {
+    fn same_char(value: unidoc_types::PdfChar) -> unidoc_pdf::PdfChar {
+        value
+    }
+    fn same_primitive(value: unidoc_types::GraphicPrimitive) -> unidoc_pdf::GraphicPrimitive {
+        value
+    }
+    fn same_kind(value: unidoc_types::GraphicKind) -> unidoc_pdf::GraphicKind {
+        value
+    }
+    fn same_image(value: unidoc_types::ExtractedImage) -> unidoc_pdf::ExtractedImage {
+        value
+    }
+    let _: fn(unidoc_types::PdfChar) -> unidoc_pdf::PdfChar = same_char;
+    let _: fn(unidoc_types::GraphicPrimitive) -> unidoc_pdf::GraphicPrimitive = same_primitive;
+    let _: fn(unidoc_types::GraphicKind) -> unidoc_pdf::GraphicKind = same_kind;
+    let _: fn(unidoc_types::ExtractedImage) -> unidoc_pdf::ExtractedImage = same_image;
+}
+
+#[test]
 fn reads_metadata_sizes_chars_and_fonts() {
     let pdf = PdfDoc::open(&fixture("quarterly-review.pdf")).unwrap();
     assert_eq!(pdf.page_count(), 3);

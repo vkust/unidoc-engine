@@ -5,6 +5,8 @@
 //! Empty strings, empty vectors, `None`, zeros and `false` are omitted from
 //! serialized JSON, except for the fields that are always mandatory.
 
+#![forbid(unsafe_code)]
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};

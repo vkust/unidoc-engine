@@ -7,8 +7,9 @@ description = "UniDoc layout: characters to styled text lines, runs and markers"
 
 [dependencies]
 unidoc-model = { path = "../unidoc-model" }
-unidoc-pdf = { path = "../unidoc-pdf" }
+unidoc-types = { path = "../unidoc-types" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 serde_json = "1"
+unidoc-pdf = { path = "../unidoc-pdf" }

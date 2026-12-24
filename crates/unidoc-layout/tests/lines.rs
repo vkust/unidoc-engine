@@ -1,7 +1,8 @@
 use unidoc_layout::lines::{
     clean_font_name, is_bold_font, is_italic_font, lines_from_chars, lines_from_chars_in_page,
 };
-use unidoc_pdf::PdfChar;
+use unidoc_pdf::PdfDoc;
+use unidoc_types::PdfChar;
 
 fn ch(text: &str, x: f64, top: f64, size: f64, font: &str) -> PdfChar {
     PdfChar {
@@ -67,7 +68,7 @@ fn maps_zapf_dingbats_bullet_glyph() {
 fn sample_pdf_produces_bold_heading_line() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/quarterly-review.pdf");
-    let pdf = unidoc_pdf::PdfDoc::open(&path).unwrap();
+    let pdf = PdfDoc::open(&path).unwrap();
     let lines = lines_from_chars(&pdf.chars(0).unwrap());
     let heading = lines
         .iter()

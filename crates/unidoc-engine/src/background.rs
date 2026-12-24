@@ -10,7 +10,7 @@ use std::io::Cursor;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use unidoc_model::{BBox, ImageAsset};
-use unidoc_pdf::{GraphicKind, GraphicPrimitive};
+use unidoc_types::{GraphicKind, GraphicPrimitive};
 
 /// Resolution of the rendered background layer.
 const BACKGROUND_DPI: f64 = 150.0;

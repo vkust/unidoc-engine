@@ -12,25 +12,13 @@ use pdfium_render::prelude::{
     PdfPage, PdfPageImageObject, PdfPageObject, PdfPageObjectCommon, PdfPageObjectsCommon,
 };
 use unidoc_model::BBox;
+use unidoc_types::ExtractedImage;
 
 use crate::{PdfDoc, PdfError};
 
 /// Dots per inch used when an image object has to be rendered from the page
 /// instead of decoded from its embedded bitmap.
 const FALLBACK_IMAGE_DPI: f32 = 150.0;
-
-/// A raster image embedded in a PDF page.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExtractedImage {
-    /// Bounding box `[x0, top, x1, bottom]` in PDF points, top-left origin.
-    pub bbox: BBox,
-    /// PNG-encoded pixels of the image.
-    pub png: Vec<u8>,
-    /// Width of the PNG image in pixels.
-    pub width: u32,
-    /// Height of the PNG image in pixels.
-    pub height: u32,
-}
 
 /// Bounding boxes of embedded raster image objects (no pixel decoding).
 pub(crate) fn image_boxes(page: &PdfPage<'_>) -> Vec<BBox> {

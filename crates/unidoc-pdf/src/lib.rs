@@ -6,6 +6,8 @@
 //! directory on first use, so no network access is needed at runtime. Set
 //! `PDFIUM_PATH` to load a specific library file instead.
 
+#![forbid(unsafe_code)]
+
 mod chars;
 mod graphics;
 mod images;
@@ -20,9 +22,7 @@ use pdfium_render::prelude::{
 };
 use unidoc_model::BBox;
 
-pub use chars::PdfChar;
-pub use graphics::{GraphicKind, GraphicPrimitive};
-pub use images::ExtractedImage;
+pub use unidoc_types::{ExtractedImage, GraphicKind, GraphicPrimitive, PdfChar};
 
 /// Maximum bitmap side accepted by [`PdfDoc::render`] and
 /// [`PdfDoc::render_region`].

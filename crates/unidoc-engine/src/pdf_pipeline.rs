@@ -12,7 +12,8 @@ use unidoc_layout::point_in_bbox;
 use unidoc_layout::tables::extract_vector_tables;
 use unidoc_model::{BBox, Block, BlockKind, Document, ImageAsset, Page, TextLine};
 use unidoc_ocr::{resolve_models_dir, OcrEngine};
-use unidoc_pdf::{ExtractedImage, GraphicKind, GraphicPrimitive, PdfChar, PdfDoc, PdfError};
+use unidoc_pdf::{PdfDoc, PdfError};
+use unidoc_types::{ExtractedImage, GraphicKind, GraphicPrimitive, PdfChar};
 
 use crate::background::render_background;
 use crate::ocr_support::{has_text_content, ocr_page_content, rgb_image_asset};

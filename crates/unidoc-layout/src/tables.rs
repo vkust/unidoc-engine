@@ -9,7 +9,7 @@
 //! both boundaries and backgrounds.
 
 use unidoc_model::{BBox, Block, BlockKind, Table, TableCell, TextLine, TextRun};
-use unidoc_pdf::{GraphicKind, GraphicPrimitive, PdfChar};
+use unidoc_types::{GraphicKind, GraphicPrimitive, PdfChar};
 
 use crate::lines::{clean_font_name, is_bold_font, is_italic_font, lines_from_chars};
 use crate::point_in_bbox;
