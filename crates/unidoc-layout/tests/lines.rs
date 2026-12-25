@@ -8,6 +8,7 @@ fn ch(text: &str, x: f64, top: f64, size: f64, font: &str) -> PdfChar {
     PdfChar {
         text: text.into(),
         bbox: [x, top, x + size * 0.5, top + size],
+        baseline: 0.0,
         font_name: font.into(),
         font_size: size,
         bold: false,

@@ -957,6 +957,8 @@ pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec
         text_lines.push(TextLine {
             text: line.text.clone(),
             bbox: page_bbox,
+            baseline: 0.0,
+            marker_body_x: 0.0,
             font_size: style.font_size,
             font_name: FONT_NAME.to_string(),
             bold: style.bold,

@@ -16,6 +16,8 @@ pub struct PdfChar {
     pub text: String,
     /// Bounding box `[x0, top, x1, bottom]` in PDF points, top-left origin.
     pub bbox: BBox,
+    /// Baseline position (top-left origin y); `0.0` when unavailable.
+    pub baseline: f64,
     /// Font name as reported by PDFium (e.g. `Helvetica-Bold`).
     pub font_name: String,
     /// Font size in PDF points.
@@ -103,6 +105,7 @@ mod tests {
         PdfChar {
             text: "A".to_string(),
             bbox: [10.0, 20.0, 30.0, 40.0],
+            baseline: 0.0,
             font_name: "Helvetica-Bold".to_string(),
             font_size: 12.0,
             bold: true,

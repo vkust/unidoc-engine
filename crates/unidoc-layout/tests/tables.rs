@@ -22,6 +22,7 @@ fn ch(text: &str, x: f64, top: f64, size: f64) -> PdfChar {
     PdfChar {
         text: text.into(),
         bbox: [x, top, x + size * 0.5, top + size],
+        baseline: 0.0,
         font_name: "Helvetica".into(),
         font_size: size,
         bold: false,
@@ -1110,8 +1111,11 @@ fn vertical_multiline_cell_glyphs_report_rotation() {
     let t = tables[0].table.as_ref().unwrap();
     let cell = t.cells[0][0].as_ref().unwrap();
     assert_eq!(cell.rotation, 90.0);
-    assert_eq!(cell.text, "ABCDEFGH");
-    assert_eq!(cell.runs[0].text, "ABCDEFGH");
+    assert_eq!(cell.text, "ABCD\nEFGH");
+    // Wrapped vertical header lines are separate visual lines (space spacer
+    // run between them), not concatenated into a single word.
+    assert_eq!(cell.runs[0].text, "ABCD");
+    assert_eq!(cell.runs[2].text, "EFGH");
 }
 
 #[test]

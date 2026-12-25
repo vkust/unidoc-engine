@@ -24,9 +24,15 @@ pub(crate) fn extract_chars(
         let Some(unicode) = ch.unicode_char() else {
             continue;
         };
-        let Ok(rect) = ch.tight_bounds() else {
-            // Some entries (for example generated hyphens) have no glyph box
-            // that can be used for layout geometry.
+        let rect = ch
+            .loose_bounds()
+            .or_else(|_| ch.tight_bounds())
+            .map_err(|_| {
+                // Some entries (for example generated hyphens) have no glyph box
+                // that can be used for layout geometry.
+                PdfError::Decode("missing glyph box".to_string())
+            });
+        let Ok(rect) = rect else {
             continue;
         };
 
@@ -35,6 +41,12 @@ pub(crate) fn extract_chars(
         let top = page_height - rect.top().value as f64;
         let bottom = page_height - rect.bottom().value as f64;
 
+        let origin = ch
+            .origin()
+            .ok()
+            .map(|(_, y)| page_height - y.value as f64)
+            .filter(|baseline| baseline.is_finite())
+            .unwrap_or(0.0);
         let font_name = ch.font_name();
         let matrix = ch.matrix().ok();
         // `unscaled_font_size` is in text space; PDFs that scale the text
@@ -54,6 +66,7 @@ pub(crate) fn extract_chars(
         result.push(PdfChar {
             text: unicode.to_string(),
             bbox: [left, top, right, bottom],
+            baseline: origin,
             font_name,
             font_size,
             bold,

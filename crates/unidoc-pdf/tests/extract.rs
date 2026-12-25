@@ -40,7 +40,12 @@ fn reads_metadata_sizes_chars_and_fonts() {
         .iter()
         .find(|c| c.text == "Q" && c.font_size > 19.0)
         .unwrap();
-    assert!((q.bbox[0] - 62.69).abs() < 1.5 && (q.bbox[1] - 66.83).abs() < 1.5);
+    // Loose glyph boxes preserve font ascent/descent so lines/baselines align
+    // with PDF geometry instead of tight ink extents.
+    assert!(
+        (q.bbox[0] - 62.69).abs() < 1.5 && (q.bbox[1] - 64.59).abs() < 1.5,
+        "Q bbox: {q:?}"
+    );
     assert!(q.bold, "Helvetica-Bold must be bold: {q:?}");
     assert_eq!(q.color, "#000000");
     assert!(chars.iter().any(|c| c.font_name.contains("ZapfDingbats")));

@@ -97,6 +97,14 @@ pub struct TextLine {
     pub text: String,
     #[serde(skip_serializing_if = "is_zero_bbox")]
     pub bbox: BBox,
+    /// Baseline y coordinate (top-left origin) of the line; `0.0` when not
+    /// reported by the extractor.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub baseline: f64,
+    /// For a list-item line whose first glyph is a bullet symbol: x of the
+    /// first body glyph after the marker (used to place an exact tab gap).
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub marker_body_x: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub font_size: f64,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -143,6 +151,13 @@ pub struct TableCell {
     pub pad_top: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub pad_bottom: f64,
+    /// Vertical alignment of cell content (`top|center|bottom`); for rotated
+    /// text this is the Word `w:vAlign` across the cell width.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub valign: String,
+    /// Baseline-to-baseline distance for multi-line cell text (points).
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub line_pitch: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub rotation: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -167,6 +182,8 @@ impl Default for TableCell {
             pad_right: 0.0,
             pad_top: 0.0,
             pad_bottom: 0.0,
+            valign: String::new(),
+            line_pitch: 0.0,
             rotation: 0.0,
             runs: Vec::new(),
         }

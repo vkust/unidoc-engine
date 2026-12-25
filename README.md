@@ -14,7 +14,38 @@ PPTX / Markdown.
 [docs/superpowers/specs/2026-12-23-rust-universal-engine-design.md](https://github.com/vkust/PdfToAll/blob/4d38724/docs/superpowers/specs/2026-12-23-rust-universal-engine-design.md).
 Результаты бенчмарков, гейтов, упаковки и замеров холодного старта/RAM — в
 репозитории: [docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md)
-(в zip-пакет не входит, см. «Упаковка»). Текущая версия — `0.2.1`.
+(в zip-пакет не входит, см. «Упаковка»). Текущая версия — `0.2.2`.
+
+## Обновление 0.2.2 (форматирование и таблицы)
+
+Доработка по сверке flow/layout-DOCX с оригиналами на реальных файлах
+(`Условия полетов в арктике 2022 год.pdf`, `document_1.pdf`):
+
+- **Loose glyph bounds и baseline** (`unidoc-pdf/src/chars.rs`,
+  `unidoc-model`, `unidoc-layout`): символы получают полные метрические
+  боксы шрифта (`loose_bounds` с fallback на `tight_bounds`), а строки —
+  `baseline` из `FPDFText_GetCharOrigin`; `hyphen_like` распознаёт перенос
+  и в loose-боксах (`U+FFFE`/`U+FFFD`). Это выравнивает строки/абзацы и
+  интерлиньяж по исходной PDF-геометрии.
+- **Маркеры списков** (`lines.rs`): `TextLine.marker_body_x` хранит x первой
+  буквы после маркера, чтобы рендерер ставил точный табулятор вместо
+  угадывания пробелов.
+- **Повёрнутые заголовки таблиц** (`tables.rs`): `rotated_cell_lines`
+  группирует глифы по x-кластерам в несколько визуальных строк, сохраняет
+  позиционные пробелы (в т.ч. множественные) и возвращает каждую строку
+  отдельно; многострочные вертикальные заголовки больше не склеиваются в
+  одно слово.
+- **Ячейки таблиц**: `TableCell.valign` и `line_pitch` передают вертикальное
+  выравнивание и шаг строк; выравнивание повёрнутых ячеек трактуется как
+  направление чтения (`left`/`center`/`right`) при `valign` поперёк
+  ширины; многострочные flush-left ячейки с разными правыми краями остаются
+  `left`, а не ошибочно `center`.
+
+Проверено: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
+--all-targets -- -D warnings`, `cargo test --workspace --locked` (все тесты
+зелёные); реальные файлы: таблицы стр. 28/29/51, повёрнутые шапки, TOC и
+`document_1` совпадают с оригиналом по геометрии в flow- и layout-DOCX
+(арктическое пособие — 76 страниц, `document_1` — 2 страницы).
 
 ## Обновление 0.2.1 (форматирование)
 

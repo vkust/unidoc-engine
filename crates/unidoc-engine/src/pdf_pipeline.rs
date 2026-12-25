@@ -932,6 +932,7 @@ mod tests {
         let ch = |text: &str| PdfChar {
             text: text.to_string(),
             bbox: [0.0, 0.0, 1.0, 1.0],
+            baseline: 0.0,
             font_name: String::new(),
             font_size: 1.0,
             bold: false,

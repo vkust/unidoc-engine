@@ -1277,6 +1277,8 @@ fn assemble_table(
             pad_right: round2(entry.pad_right),
             pad_top: round2(entry.pad_top),
             pad_bottom: round2(entry.pad_bottom),
+            valign: String::new(),
+            line_pitch: 0.0,
             rotation: entry.rotation,
             runs: entry.runs,
         });

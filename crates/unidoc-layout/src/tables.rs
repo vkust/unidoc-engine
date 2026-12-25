@@ -1121,6 +1121,13 @@ fn cell_alignment(chars: &[&PdfChar], bbox: BBox, rotated: bool) -> String {
             {
                 return "justify".to_string();
             }
+            // Several flush-left lines with varying right edges are still a
+            // left-aligned cell even when the longest line happens to come
+            // close to both cell borders (the global gap heuristic below
+            // would otherwise call it centred).
+            if !right_aligned {
+                return "left".to_string();
+            }
         }
         if center_aligned {
             let widths: Vec<f64> = lines.iter().map(|line| line.1 - line.0).collect();
@@ -1242,62 +1249,173 @@ fn cell_rotation(chars: &[&PdfChar], font_size: f64) -> f64 {
     }
 }
 
-/// Build one reading-order line for a rotated cell.
+/// Build one reading-order line for a cluster of rotated cell glyphs.
 ///
-/// `lines_from_chars` skips rotated glyphs (vertical margin text is not body
-/// text), so stacked table headers would otherwise lose their text. Their PDF
-/// content order is already the cell's reading order.
-fn rotated_cell_line(
+/// Vertical headers wrap into several parallel lines (side by side across the
+/// column), so each x-cluster becomes a separate visual line with its own
+/// reading-order text. `cell_chars` preserves content order and keeps spaces.
+fn rotated_cell_lines(
     cell_chars: &[PdfChar],
     text_chars: &[&PdfChar],
     font_size: f64,
-) -> Option<TextLine> {
-    let mut raw = String::new();
-    for ch in cell_chars {
-        if is_text_char(ch) {
-            raw.extend(ch.text.chars().filter(|c| !c.is_control()));
-        } else if ch.text.chars().all(char::is_whitespace) && !raw.is_empty() && !raw.ends_with(' ')
-        {
-            raw.push(' ');
+) -> Vec<TextLine> {
+    if text_chars.is_empty() {
+        return Vec::new();
+    }
+    let size = if font_size > 0.0 { font_size } else { 10.0 };
+    let x_tolerance = (0.22 * size).max(0.8);
+    let mut centers: Vec<f64> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for ch in text_chars {
+        let x = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+        let mut best: Option<(usize, f64)> = None;
+        for (index, center) in centers.iter().enumerate() {
+            let distance = (x - center).abs();
+            if distance <= x_tolerance && best.is_none_or(|(_, bd)| distance < bd) {
+                best = Some((index, distance));
+            }
+        }
+        match best {
+            Some((index, _)) => {
+                let count = counts[index] as f64;
+                centers[index] = (centers[index] * count + x) / (count + 1.0);
+                counts[index] += 1;
+            }
+            None => {
+                centers.push(x);
+                counts.push(1);
+            }
         }
     }
-    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() || text_chars.is_empty() {
+    if centers.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: Vec<Vec<&PdfChar>> = vec![Vec::new(); centers.len()];
+    for ch in cell_chars {
+        if ch.text.is_empty() {
+            continue;
+        }
+        let x = (ch.bbox[0] + ch.bbox[2]) / 2.0;
+        let mut nearest = 0usize;
+        let mut nearest_distance = f64::INFINITY;
+        for (index, center) in centers.iter().enumerate() {
+            let distance = (x - center).abs();
+            if distance < nearest_distance {
+                nearest = index;
+                nearest_distance = distance;
+            }
+        }
+        if nearest_distance <= x_tolerance * 2.5 {
+            grouped[nearest].push(ch);
+        }
+    }
+    grouped
+        .iter()
+        .filter_map(|chars| build_rotated_line(chars, font_size))
+        .collect()
+}
+
+fn build_rotated_line(cell_chars: &[&PdfChar], font_size: f64) -> Option<TextLine> {
+    let text_chars: Vec<&&PdfChar> = cell_chars.iter().filter(|ch| is_text_char(ch)).collect();
+    if text_chars.is_empty() {
         return None;
     }
+    let visible: Vec<&PdfChar> = cell_chars
+        .iter()
+        .copied()
+        .filter(|ch| !ch.text.is_empty() && ch.bbox[2] > ch.bbox[0] && ch.bbox[3] > ch.bbox[1])
+        .collect();
+    let mut gaps: Vec<f64> = Vec::new();
+    for pair in visible.windows(2) {
+        let previous = pair[0];
+        let ch = pair[1];
+        let prev_center = (previous.bbox[1] + previous.bbox[3]) / 2.0;
+        let cur_center = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+        let gap = if cur_center < prev_center {
+            previous.bbox[1] - ch.bbox[3]
+        } else {
+            ch.bbox[1] - previous.bbox[3]
+        };
+        if gap.is_finite() && gap > 0.0 {
+            gaps.push(gap);
+        }
+    }
+    gaps.sort_by(|a, b| a.total_cmp(b));
+    let median_gap = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0);
+    let gap_threshold = median_gap + (font_size * 0.15).max(0.8);
+    let mut raw = String::new();
+    let mut prev: Option<&PdfChar> = None;
+    for ch in cell_chars {
+        if ch.text.is_empty() {
+            continue;
+        }
+        if ch.bbox[2] <= ch.bbox[0] || ch.bbox[3] <= ch.bbox[1] {
+            // PDFium may emit synthetic white-space markers with collapsed
+            // boxes; the positional gap is recovered from the surrounding
+            // glyphs below.
+            continue;
+        }
+        if let Some(previous) = prev {
+            let prev_center = (previous.bbox[1] + previous.bbox[3]) / 2.0;
+            let cur_center = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+            let gap = if cur_center < prev_center {
+                previous.bbox[1] - ch.bbox[3]
+            } else {
+                ch.bbox[1] - previous.bbox[3]
+            };
+            if gap > gap_threshold && !raw.is_empty() {
+                let space_w = (font_size * 0.25).max(0.5);
+                let extra = (gap / space_w).round().clamp(1.0, 12.0) as usize;
+                for _ in 0..extra {
+                    raw.push(' ');
+                }
+            }
+        }
+        if is_text_char(ch) {
+            raw.extend(ch.text.chars().filter(|c| !c.is_control()));
+        } else if ch.text.chars().all(char::is_whitespace) && !raw.is_empty() {
+            raw.push(' ');
+        }
+        prev = Some(ch);
+    }
+    let text = raw.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let owned: Vec<&PdfChar> = text_chars.into_iter().copied().collect();
     let bbox = [
-        text_chars
+        owned
             .iter()
             .map(|ch| ch.bbox[0])
             .fold(f64::INFINITY, f64::min),
-        text_chars
+        owned
             .iter()
             .map(|ch| ch.bbox[1])
             .fold(f64::INFINITY, f64::min),
-        text_chars
+        owned
             .iter()
             .map(|ch| ch.bbox[2])
             .fold(f64::NEG_INFINITY, f64::max),
-        text_chars
+        owned
             .iter()
             .map(|ch| ch.bbox[3])
             .fold(f64::NEG_INFINITY, f64::max),
     ];
-    let names: Vec<String> = text_chars
+    let names: Vec<String> = owned
         .iter()
         .map(|ch| clean_font_name(&ch.font_name))
         .collect();
     let font_name = dominant(&names);
-    let colors: Vec<String> = text_chars.iter().map(|ch| ch.color.clone()).collect();
+    let colors: Vec<String> = owned.iter().map(|ch| ch.color.clone()).collect();
     let color = dominant(&colors);
-    let total = text_chars.len();
-    let bold = text_chars
+    let total = owned.len();
+    let bold = owned
         .iter()
         .filter(|ch| ch.bold || is_bold_font(&ch.font_name))
         .count()
         * 2
         > total;
-    let italic = text_chars
+    let italic = owned
         .iter()
         .filter(|ch| ch.italic || is_italic_font(&ch.font_name))
         .count()
@@ -1315,6 +1433,8 @@ fn rotated_cell_line(
     Some(TextLine {
         text,
         bbox,
+        baseline: 0.0,
+        marker_body_x: 0.0,
         font_size,
         font_name,
         bold,
@@ -1359,9 +1479,12 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     // builder intentionally skips. Build their single reading-order line
     // before any early return so text, runs and rotation all survive.
     let lines = if rotation != 0.0 || text_chars.iter().any(|ch| ch.rotated) {
-        rotated_cell_line(&cell_chars, &text_chars, font_size)
-            .map(|line| vec![line])
-            .unwrap_or_else(|| lines_from_chars(&cell_chars))
+        let rotated = rotated_cell_lines(&cell_chars, &text_chars, font_size);
+        if rotated.is_empty() {
+            lines_from_chars(&cell_chars)
+        } else {
+            rotated
+        }
     } else {
         lines_from_chars(&cell_chars)
     };
@@ -1412,7 +1535,6 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     let colors: Vec<String> = text_chars.iter().map(|ch| ch.color.clone()).collect();
     cell.color = dominant(&colors);
 
-    cell.align = cell_alignment(&text_chars, bbox, rotation != 0.0);
     cell.rotation = rotation;
 
     let left = text_chars
@@ -1435,6 +1557,94 @@ fn fill_cell_text(cell: &mut TableCell, bbox: BBox, chars: &[PdfChar]) {
     cell.pad_right = round2((x1 - right).max(0.0));
     cell.pad_top = round2((text_top - top).max(0.0));
     cell.pad_bottom = round2((bottom - text_bottom).max(0.0));
+
+    let tol = (0.25 * font_size).max(1.5);
+    if rotation != 0.0 {
+        // Rotated headers read along the vertical axis: Word's paragraph
+        // alignment follows that reading direction, while w:vAlign positions
+        // the (possibly wrapped) text block across the cell width. Derived
+        // from the clamped loose glyph pads (loose rotated boxes extend
+        // slightly past cell borders, so avoid raw negative gaps).
+        let (start_gap, end_gap) = if (45.0..225.0).contains(&rotation) {
+            (cell.pad_bottom, cell.pad_top)
+        } else {
+            (cell.pad_top, cell.pad_bottom)
+        };
+        cell.align = if (start_gap - end_gap).abs() <= tol {
+            "center".to_string()
+        } else if start_gap < end_gap {
+            "left".to_string()
+        } else {
+            "right".to_string()
+        };
+        let cross_tol = (0.35 * font_size).max(2.5);
+        cell.valign = if (cell.pad_left - cell.pad_right).abs() <= cross_tol {
+            "center".to_string()
+        } else if cell.pad_left < cell.pad_right {
+            // For btLr/tbRl cells Word's w:vAlign=top aligns the block to
+            // the left edge of the unrotated cell.
+            "top".to_string()
+        } else {
+            "bottom".to_string()
+        };
+    } else {
+        cell.align = cell_alignment(&text_chars, bbox, false);
+        let raw_top = text_top - top;
+        let raw_bottom = bottom - text_bottom;
+        let center_tol = (0.12 * font_size).max(1.0);
+        cell.valign = if (raw_top - raw_bottom).abs() <= center_tol
+            && raw_top > -center_tol
+            && raw_bottom > -center_tol
+        {
+            "center".to_string()
+        } else if raw_top <= raw_bottom {
+            "top".to_string()
+        } else {
+            "bottom".to_string()
+        };
+    }
+
+    if lines.len() >= 2 {
+        let mut pitches: Vec<f64> = Vec::new();
+        if rotation != 0.0 {
+            // For rotated text, visual lines are laid out side-by-side across
+            // the cell width: the pitch is the distance between their x
+            // centres (incl. spaces, which do not start a visible line).
+            let mut centers: Vec<f64> = lines
+                .iter()
+                .map(|line| (line.bbox[0] + line.bbox[2]) / 2.0)
+                .collect();
+            centers.sort_by(|a, b| a.total_cmp(b));
+            pitches.extend(
+                centers
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .filter(|pitch| *pitch > 0.5),
+            );
+        } else {
+            let mut baselines: Vec<f64> = lines
+                .iter()
+                .map(|line| {
+                    if line.baseline > 0.0 {
+                        line.baseline
+                    } else {
+                        line.bbox[1] + font_size * 0.8
+                    }
+                })
+                .collect();
+            baselines.sort_by(|a, b| a.total_cmp(b));
+            pitches.extend(
+                baselines
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .filter(|pitch| *pitch > 0.5),
+            );
+        }
+        pitches.sort_by(|a, b| a.total_cmp(b));
+        if let Some(pitch) = pitches.get(pitches.len() / 2) {
+            cell.line_pitch = round2(*pitch);
+        }
+    }
 }
 
 /// Extract tables drawn as vector grids or as strongly aligned borderless
@@ -2107,6 +2317,7 @@ mod tests {
         PdfChar {
             text: text.to_string(),
             bbox: [x, top, x + size * 0.5, top + size],
+            baseline: 0.0,
             font_name: "Helvetica".to_string(),
             font_size: size,
             bold: false,

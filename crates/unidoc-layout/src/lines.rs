@@ -158,6 +158,7 @@ struct Glyph {
     italic: bool,
     underline: bool,
     color: String,
+    baseline: f64,
     /// Index of the source character in the PDFium text-page order. Spaces
     /// are attached to the glyphs around them in this order because PDFium's
     /// synthetic space boxes can be misplaced (for example inside the
@@ -244,10 +245,13 @@ fn glyph_from_char(ch: &PdfChar, order: usize) -> Option<Glyph> {
         height
     };
     // PDFium reports unmapped glyphs (for example the hyphen in a line-break
-    // hyphenation) as control characters or U+FFFE/U+FFFD. A wide, flat box
-    // is a hyphen; mapping it lets paragraph joining drop the break without a
-    // space.
-    let hyphen_like = width > height * 1.5 && height <= size_guess * 0.35;
+    // hyphenation) as control characters or U+FFFE/U+FFFD. With tight ink
+    // bounds it is a wide flat box; primary extraction now uses loose glyph
+    // boxes (full ascent..descent height), where the same hyphen is a
+    // narrow, full-height box. Map both shapes to a hyphen so paragraph
+    // joining can drop the break without a space.
+    let hyphen_like = width > height * 1.5 && height <= size_guess * 0.35
+        || height >= size_guess * 0.8 && width >= size_guess * 0.12 && width <= size_guess * 0.8;
     let unmapped = is_ignored_control(&ch.text) || ch.text == "\u{fffe}" || ch.text == "\u{fffd}";
     let (text, symbol) = if hyphen_like && unmapped {
         ("-".to_string(), false)
@@ -278,6 +282,11 @@ fn glyph_from_char(ch: &PdfChar, order: usize) -> Option<Glyph> {
         italic: ch.italic || is_italic_font(&ch.font_name),
         underline: ch.underline,
         color: ch.color.clone(),
+        baseline: if ch.baseline.is_finite() && ch.baseline > 0.0 {
+            ch.baseline
+        } else {
+            0.0
+        },
         order,
     })
 }
@@ -402,12 +411,33 @@ fn line_from_segment(
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
+    let mut baseline_sum = 0.0;
+    let mut baseline_count = 0usize;
     for glyph in segment {
         bbox[0] = bbox[0].min(glyph.bbox[0]);
         bbox[1] = bbox[1].min(glyph.bbox[1]);
         bbox[2] = bbox[2].max(glyph.bbox[2]);
         bbox[3] = bbox[3].max(glyph.bbox[3]);
+        if glyph.baseline > 0.0 {
+            baseline_sum += glyph.baseline;
+            baseline_count += 1;
+        }
     }
+    let baseline = if baseline_count > 0 {
+        baseline_sum / baseline_count as f64
+    } else {
+        0.0
+    };
+    let marker_body_x = if segment.first().is_some_and(|glyph| {
+        matches!(
+            glyph.text.as_str(),
+            "•" | "●" | "■" | "◆" | "□" | "❖" | "▪" | "◦"
+        )
+    }) {
+        segment.get(1).map_or(0.0, |glyph| glyph.bbox[0])
+    } else {
+        0.0
+    };
 
     // Dominant run = the run carrying the most characters (ties: first run).
     let mut dominant = 0;
@@ -424,6 +454,8 @@ fn line_from_segment(
     Some(TextLine {
         text,
         bbox,
+        baseline,
+        marker_body_x,
         font_size: style.font_size,
         font_name: style.font_name.clone(),
         bold: style.bold,
