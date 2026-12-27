@@ -321,9 +321,12 @@ impl OcrEngine {
         }
         let base_rot = if axis0 >= axis90 { 0u32 } else { 90u32 };
 
-        // Step 2: detect text boxes on the upright image, then use the 0°/180°
-        // classifier on the largest full-resolution boxes to decide whether
-        // the page itself is upside down relative to `base_rot`.
+        // Step 2: detect text boxes on the image, then decide whether the page
+        // is upside down relative to `base_rot` by recognizing a few sampled
+        // boxes in both orientations. The PP-OCR 0°/180° classifier
+        // confidently misclassifies long Cyrillic lines as upside down, so it
+        // is only a last-resort fallback when recognition yields no usable
+        // text in either orientation.
         let mut rot = base_rot;
         let mut upright = rotate_image(image, rot);
         let mut boxes = self.detect_upright(&upright)?;
@@ -337,19 +340,44 @@ impl OcrEngine {
             .filter(|b| b.width() >= 24.0 && b.height() >= 10.0 && b.width() >= 1.5 * b.height())
             .collect();
         sample.sort_by(|a, b| (b.width() * b.height()).total_cmp(&(a.width() * a.height())));
+        let mut upright_total = 0.0f32;
+        let mut rotated_total = 0.0f32;
+        let mut rotated_votes = 0usize;
         let mut checked = 0usize;
-        let mut flipped = 0usize;
-        for b in sample.iter().take(3) {
+        for b in sample.iter().take(5) {
             let Some(crop) = crop_box(&upright, *b, up_w, up_h) else {
                 continue;
             };
+            let candidate = self.recognize_candidates(&crop)?;
+            let rotated_crop = imageops::rotate180(&crop);
+            let rotated_candidate = self.recognize_candidates(&rotated_crop)?;
+            let upright_quality = candidate_quality(candidate.as_ref());
+            let rotated_quality = candidate_quality(rotated_candidate.as_ref());
+            upright_total += upright_quality;
+            rotated_total += rotated_quality;
             checked += 1;
-            let (is_180, _) = self.cls.classify_180(&crop)?;
-            if is_180 {
-                flipped += 1;
+            if rotated_quality > upright_quality + 0.15 {
+                rotated_votes += 1;
             }
         }
-        if checked > 0 && flipped * 2 > checked {
+        let mut flip =
+            checked > 0 && rotated_votes * 2 > checked && rotated_total > upright_total + 0.30;
+        if checked > 0 && upright_total < 0.15 && rotated_total < 0.15 {
+            // Recognition has no useful opinion (for example a blank or
+            // decorative page); fall back to the orientation classifier.
+            let mut classifier_votes = 0usize;
+            for b in sample.iter().take(3) {
+                let Some(crop) = crop_box(&upright, *b, up_w, up_h) else {
+                    continue;
+                };
+                let (is_180, _) = self.cls.classify_180(&crop)?;
+                if is_180 {
+                    classifier_votes += 1;
+                }
+            }
+            flip = classifier_votes * 2 > checked.min(3);
+        }
+        if flip {
             rot = (base_rot + 180) % 360;
             upright = rotate_image(image, rot);
             boxes = self.detect_upright(&upright)?;
@@ -386,15 +414,17 @@ impl OcrEngine {
                 .is_none_or(|(_, conf)| *conf < LINE_FLIP_RETRY_CONFIDENCE)
             {
                 let flipped = imageops::rotate180(&crop);
-                if let Some(alt) = self.recognize_candidates(&flipped)? {
-                    if best
-                        .as_ref()
-                        .is_none_or(|(_, conf)| alt.1 > *conf + LINE_FLIP_MARGIN)
-                    {
-                        best = Some(alt);
+                let alt = self.recognize_candidates(&flipped)?;
+                let prefer_cyrillic = best.as_ref().is_some_and(|(text, _)| has_cyrillic(text))
+                    || (!best.as_ref().is_some_and(|(text, _)| has_latin(text))
+                        && alt.as_ref().is_some_and(|(text, _)| has_cyrillic(text)));
+                let chosen = choose_line_candidate(best.clone(), alt.clone(), prefer_cyrillic);
+                if let Some(alt_result) = alt {
+                    if chosen.as_ref() == Some(&alt_result) {
                         flipped_crop = Some(flipped);
                     }
                 }
+                best = chosen;
             }
             // Step 4b: low-confidence non-Cyrillic lines get a second opinion
             // from the compact fallback recognizer(s).
@@ -511,6 +541,156 @@ fn select_with_fallback(
 
 fn has_cyrillic(text: &str) -> bool {
     text.chars().any(is_cyrillic_char)
+}
+
+fn has_latin(text: &str) -> bool {
+    text.chars().any(|ch| ch.is_ascii_alphabetic())
+}
+
+fn text_plausibility_auto(text: &str) -> f32 {
+    let cyrillic = text.chars().filter(|&ch| is_cyrillic_char(ch)).count();
+    let latin = text.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
+    text_plausibility(text, cyrillic >= latin)
+}
+
+fn candidate_quality(candidate: Option<&(String, f32)>) -> f32 {
+    let Some((text, confidence)) = candidate else {
+        return 0.0;
+    };
+    if !is_valid_candidate(text) {
+        return 0.0;
+    }
+    let plausibility = text_plausibility_auto(text);
+    confidence.clamp(0.0, 1.0) * (0.35 + 0.65 * plausibility)
+}
+
+/// Estimate how much a recognized line looks like real text rather than a
+/// rotated-crop/recognizer artifact. Confidence alone is unsafe here: PP-OCR
+/// sometimes returns gibberish for a 180°-rotated Cyrillic crop with a higher
+/// mean CTC score than the correct upright transcription.
+fn text_plausibility(text: &str, prefer_cyrillic: bool) -> f32 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    let mut cyrillic = 0usize;
+    let mut latin = 0usize;
+    let mut digits = 0usize;
+    let mut bad_symbols = 0usize;
+    let mut punctuation = 0usize;
+    let mut mixed_words = 0usize;
+    let mut words = 0usize;
+    let mut total_chars = 0usize;
+    for word in trimmed.split_whitespace() {
+        words += 1;
+        let mut word_cyr = 0usize;
+        let mut word_lat = 0usize;
+        for ch in word.chars() {
+            total_chars += 1;
+            if is_cyrillic_char(ch) {
+                cyrillic += 1;
+                word_cyr += 1;
+            } else if ch.is_ascii_alphabetic() {
+                latin += 1;
+                word_lat += 1;
+            } else if ch.is_ascii_digit() {
+                digits += 1;
+            } else if matches!(
+                ch,
+                '.' | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '«'
+                    | '»'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '-'
+                    | '–'
+                    | '—'
+                    | '/'
+                    | '%'
+                    | '№'
+                    | '°'
+                    | '+'
+                    | '='
+            ) {
+                punctuation += 1;
+            } else if ch.is_whitespace() {
+            } else {
+                bad_symbols += 1;
+            }
+        }
+        if word_cyr > 0 && word_lat > 0 {
+            mixed_words += 1;
+        }
+    }
+    let letters = cyrillic + latin;
+    let mut score = if letters == 0 {
+        if digits > 0 {
+            0.55
+        } else {
+            0.20
+        }
+    } else {
+        let target = if prefer_cyrillic { cyrillic } else { latin };
+        let ratio = target as f32 / letters as f32;
+        let mut value = 0.25 + 0.55 * ratio;
+        if target < 2 {
+            value -= 0.10;
+        }
+        value
+    };
+    if words > 0 {
+        score -= 0.55 * (mixed_words as f32 / words as f32);
+    }
+    if total_chars > 0 {
+        score -= 0.55 * (bad_symbols as f32 / total_chars as f32);
+    }
+    if letters > 0 && punctuation as f32 > letters as f32 * 0.6 {
+        score -= 0.15;
+    }
+    score.clamp(0.0, 1.0)
+}
+
+/// Decide whether to keep the upright OCR candidate or replace it with the
+/// 180°-rotated retry. The flip is accepted only with both a confidence margin
+/// and a real plausibility gain (or when the upright text is unusable).
+fn choose_line_candidate(
+    upright: Option<(String, f32)>,
+    flipped: Option<(String, f32)>,
+    prefer_cyrillic: bool,
+) -> Option<(String, f32)> {
+    let upright = upright.filter(|(text, _)| is_valid_candidate(text));
+    let flipped = flipped.filter(|(text, _)| is_valid_candidate(text));
+    match (upright, flipped) {
+        (None, None) => None,
+        (None, Some(candidate)) => {
+            let plausibility = text_plausibility(&candidate.0, prefer_cyrillic);
+            (plausibility >= 0.35 || candidate.1 >= 0.80).then_some(candidate)
+        }
+        (Some(candidate), None) => Some(candidate),
+        (Some(upright), Some(flipped)) => {
+            if upright.1 >= LINE_FLIP_RETRY_CONFIDENCE {
+                return Some(upright);
+            }
+            let upright_score = text_plausibility(&upright.0, prefer_cyrillic);
+            let flipped_score = text_plausibility(&flipped.0, prefer_cyrillic);
+            let confidence_margin = flipped.1 >= upright.1 + LINE_FLIP_MARGIN;
+            let plausible_swap = confidence_margin && flipped_score >= upright_score + 0.15;
+            let upright_unusable = upright_score < 0.35
+                && flipped_score >= upright_score + 0.25
+                && flipped.1 >= upright.1;
+            if plausible_swap || upright_unusable {
+                Some(flipped)
+            } else {
+                Some(upright)
+            }
+        }
+    }
 }
 
 fn is_valid_candidate(text: &str) -> bool {
@@ -699,6 +879,62 @@ mod tests {
         let picked = select_with_fallback(prim("Fouer score", 0.70), bad, 0.88).unwrap();
         assert_eq!(picked.0, "Fouer score");
         assert!(select_with_fallback(None, None, 0.88).is_none());
+    }
+
+    #[test]
+    fn plausibility_penalizes_mixed_script_and_symbol_garbage() {
+        let good_cyr = text_plausibility("предупреждение коррупционных правонарушений;", true);
+        let garbage_cyr = text_plausibility("иинәтноd хнноипd инәж", true);
+        assert!(
+            good_cyr > garbage_cyr + 0.4,
+            "good={good_cyr} garbage={garbage_cyr}"
+        );
+        let good_short = text_plausibility("коррупции»;", true);
+        let bad_short = text_plausibility("«ии^ddo", true);
+        assert!(
+            good_short > bad_short + 0.4,
+            "good={good_short} bad={bad_short}"
+        );
+    }
+
+    #[test]
+    fn candidate_quality_prefers_plausible_text_over_confident_gibberish() {
+        let good = candidate_quality(Some(&("коррупции»;".to_string(), 0.70)));
+        let garbage = candidate_quality(Some(&("«ии^ddo".to_string(), 0.90)));
+        assert!(good > garbage + 0.25, "good={good} garbage={garbage}");
+    }
+
+    #[test]
+    fn choose_line_candidate_keeps_plausible_upright_over_gibberish_flip() {
+        let upright = Some(("коррупции»;".to_string(), 0.42));
+        let flipped = Some(("«ии^ddo".to_string(), 0.90));
+        let picked = choose_line_candidate(upright.clone(), flipped, true).unwrap();
+        assert_eq!(picked.0, upright.unwrap().0);
+    }
+
+    #[test]
+    fn choose_line_candidate_accepts_flip_for_upside_down_line() {
+        let upright = Some(("...".to_string(), 0.10));
+        let flipped = Some(("ОБРАЗЕЦ".to_string(), 0.92));
+        let picked = choose_line_candidate(upright, flipped, true).unwrap();
+        assert_eq!(picked.0, "ОБРАЗЕЦ");
+
+        let picked =
+            choose_line_candidate(None, Some(("ОБРАЗЕЦ".to_string(), 0.92)), true).unwrap();
+        assert_eq!(picked.0, "ОБРАЗЕЦ");
+    }
+
+    #[test]
+    fn choose_line_candidate_requires_margin_and_plausibility() {
+        let upright = Some(("коррупции»;".to_string(), 0.55));
+        let flipped = Some(("коррупции»;".to_string(), 0.60));
+        let picked = choose_line_candidate(upright.clone(), flipped, true).unwrap();
+        assert_eq!(picked.0, upright.clone().unwrap().0);
+        // A plausible flip must still beat the upright confidence + margin.
+        let low_upright = Some(("коррупции»;".to_string(), 0.40));
+        let flip = Some(("предупреждение".to_string(), 0.45));
+        let picked = choose_line_candidate(low_upright.clone(), flip, true).unwrap();
+        assert_eq!(picked.0, low_upright.unwrap().0);
     }
 
     #[test]
