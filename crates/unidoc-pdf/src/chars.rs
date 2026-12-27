@@ -59,9 +59,7 @@ pub(crate) fn extract_chars(
         let font_size = ch.unscaled_font_size().value as f64 * scale;
         let bold = is_bold(&ch, &font_name);
         let italic = is_italic(&ch, &font_name);
-        let rotated = matrix
-            .map(|matrix| matrix.b().abs() > 0.05 || matrix.c().abs() > 0.05)
-            .unwrap_or(false);
+        let rotated = matrix.as_ref().is_some_and(is_rotated_matrix);
 
         result.push(PdfChar {
             text: unicode.to_string(),
@@ -78,6 +76,16 @@ pub(crate) fn extract_chars(
     }
 
     Ok(result)
+}
+
+/// True when the text baseline is rotated away from horizontal (vertical
+/// headers/stamps). A non-zero shear `c` with horizontal `(a, b)` is synthetic
+/// italic slant (for example SymbolMT Greek glyphs), not a rotated glyph.
+fn is_rotated_matrix(matrix: &pdfium_render::prelude::PdfMatrix) -> bool {
+    let a = f64::from(matrix.a());
+    let b = f64::from(matrix.b());
+    let scale = a.hypot(b);
+    scale > 1e-6 && b.abs() > 0.25 * scale
 }
 
 fn fill_color(ch: &PdfPageTextChar<'_>) -> String {
@@ -141,6 +149,26 @@ fn font_name_is_italic(font_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_matrix_distinguishes_vertical_text_from_italic_shear() {
+        use pdfium_render::prelude::PdfMatrix;
+        assert!(!is_rotated_matrix(&PdfMatrix::new(
+            12.0, 0.0, 0.0, 12.0, 0.0, 0.0
+        )));
+        // SymbolMT synthetic italic shear (c != 0, baseline still horizontal).
+        assert!(!is_rotated_matrix(&PdfMatrix::new(
+            12.0, 0.0, 4.0, 12.0, 0.0, 0.0
+        )));
+        // 90° vertical header text.
+        assert!(is_rotated_matrix(&PdfMatrix::new(
+            0.0, 12.0, -12.0, 0.0, 0.0, 0.0
+        )));
+        // 270° vertical text.
+        assert!(is_rotated_matrix(&PdfMatrix::new(
+            0.0, -12.0, 12.0, 0.0, 0.0, 0.0
+        )));
+    }
 
     #[test]
     fn bold_font_name_heuristics() {
