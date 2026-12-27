@@ -82,6 +82,10 @@ pub struct GraphicPrimitive {
     pub fill_color: String,
     /// Stroke width in PDF points; `0.0` when the primitive is not stroked.
     pub stroke_width: f64,
+    /// Exact segment geometry in PDF points (top-left origin): two points for a
+    /// straight line, a flattened polyline for a Bezier curve, empty for Rect.
+    /// Background rendering uses this instead of guessing from `bbox`.
+    pub polyline: Vec<[f64; 2]>,
 }
 
 /// A raster image embedded in a PDF page.

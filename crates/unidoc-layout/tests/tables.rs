@@ -16,6 +16,7 @@ fn prim(kind: GraphicKind, b: [f64; 4], stroke: &str, fill: &str, width: f64) ->
         stroke_color: stroke.into(),
         fill_color: fill.into(),
         stroke_width: width,
+        polyline: Vec::new(),
     }
 }
 fn ch(text: &str, x: f64, top: f64, size: f64) -> PdfChar {

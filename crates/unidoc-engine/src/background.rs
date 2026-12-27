@@ -89,25 +89,21 @@ pub fn render_background(
                     drew = true;
                 }
             }
-            GraphicKind::Line => {
+            GraphicKind::Line | GraphicKind::Curve => {
+                // Only stroke the exact segment geometry. Falling back to the
+                // bounding box turns diagonal lines and formula curves into
+                // thick blobs, so bbox-only lines are limited to axis-aligned
+                // rules (horizontal/vertical) and bbox fills are ignored.
                 if let Some(color) = stroke {
-                    draw_line_primitive(&mut canvas, &bbox, scale, stroke_px, color);
-                    drew = true;
-                } else if let Some(color) = fill {
-                    draw_filled_rect(&mut canvas, &bbox, scale, color);
-                    drew = true;
-                }
-            }
-            GraphicKind::Curve => {
-                // Primitive carries only the curve's bounding box; fill the
-                // box for filled curves and trace the outline for strokes.
-                if let Some(color) = fill {
-                    draw_filled_rect(&mut canvas, &bbox, scale, color);
-                    drew = true;
-                }
-                if let Some(color) = stroke {
-                    draw_stroked_rect(&mut canvas, &bbox, scale, stroke_px, color);
-                    drew = true;
+                    if primitive.polyline.len() >= 2 {
+                        draw_polyline(&mut canvas, &primitive.polyline, scale, stroke_px, color);
+                        drew = true;
+                    } else if primitive.kind == GraphicKind::Line
+                        && (bbox[2] - bbox[0] <= 0.5 || bbox[3] - bbox[1] <= 0.5)
+                    {
+                        draw_line_primitive(&mut canvas, &bbox, scale, stroke_px, color);
+                        drew = true;
+                    }
                 }
             }
         }
@@ -240,6 +236,26 @@ fn draw_stroked_rect(
     draw_thick_line(canvas, x1, y0, x1, y1, thickness, color);
 }
 
+fn draw_polyline(
+    canvas: &mut RgbaImage,
+    points: &[[f64; 2]],
+    scale: f64,
+    thickness: f64,
+    color: [u8; 4],
+) {
+    for pair in points.windows(2) {
+        draw_thick_line(
+            canvas,
+            pair[0][0] * scale,
+            pair[0][1] * scale,
+            pair[1][0] * scale,
+            pair[1][1] * scale,
+            thickness,
+            color,
+        );
+    }
+}
+
 fn draw_line_primitive(
     canvas: &mut RgbaImage,
     bbox: &BBox,
@@ -318,7 +334,65 @@ mod tests {
             stroke_color: stroke.to_string(),
             fill_color: fill.to_string(),
             stroke_width: width,
+            polyline: Vec::new(),
         }
+    }
+
+    #[test]
+    fn polyline_line_follows_segment_not_bbox_diagonal() {
+        let mut diagonal = primitive(
+            GraphicKind::Line,
+            [10.0, 10.0, 90.0, 10.0],
+            "#000000",
+            "",
+            2.0,
+        );
+        // Exact anti-diagonal segment [10,90] -> [90,10] inside bbox below.
+        diagonal.bbox = [10.0, 10.0, 90.0, 90.0];
+        diagonal.polyline = vec![[10.0, 90.0], [90.0, 10.0]];
+        let asset = render_background(&[diagonal], &[], 100.0, 100.0).unwrap();
+        let decoded = image::load_from_memory(&asset.data).unwrap().to_rgba8();
+        let scale = 150.0 / 72.0;
+        let point = |x: f64, y: f64| ((x * scale).round() as u32, (y * scale).round() as u32);
+        // A point on the bbox's main diagonal is not on the real anti-diagonal.
+        let (x, y) = point(20.0, 20.0);
+        assert_eq!(decoded.get_pixel(x, y)[3], 0);
+        // A point near the actual anti-diagonal is painted.
+        let (x, y) = point(20.0, 80.0);
+        assert!(decoded.get_pixel(x, y)[3] > 0);
+    }
+
+    #[test]
+    fn curve_stroke_is_local_to_polyline() {
+        let mut curve = primitive(
+            GraphicKind::Curve,
+            [10.0, 10.0, 90.0, 90.0],
+            "#000000",
+            "",
+            1.0,
+        );
+        curve.polyline = vec![[10.0, 10.0], [30.0, 50.0], [50.0, 20.0], [90.0, 90.0]];
+        let asset = render_background(&[curve], &[], 100.0, 100.0).unwrap();
+        let decoded = image::load_from_memory(&asset.data).unwrap().to_rgba8();
+        let scale = 150.0 / 72.0;
+        // A corner far from the traced curve stays transparent.
+        let (x, y) = ((85.0 * scale) as u32, (15.0 * scale) as u32);
+        assert_eq!(decoded.get_pixel(x, y)[3], 0);
+        // A stroke pixel is painted near the first polyline segment.
+        let (x, y) = ((20.0 * scale) as u32, (30.0 * scale) as u32);
+        assert!(decoded.get_pixel(x, y)[3] > 0);
+    }
+
+    #[test]
+    fn curve_fill_without_geometry_does_not_fill_bbox() {
+        let primitives = vec![primitive(
+            GraphicKind::Curve,
+            [10.0, 10.0, 90.0, 90.0],
+            "",
+            "#000000",
+            0.0,
+        )];
+        assert!(render_background(&primitives, &[], 100.0, 100.0).is_none());
     }
 
     #[test]
