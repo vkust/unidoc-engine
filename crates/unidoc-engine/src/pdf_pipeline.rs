@@ -852,6 +852,36 @@ fn formula_has_inline_neighbors(
     hgap <= 30.0
 }
 
+fn formula_is_prose_heavy(members: &[usize], chars: &[PdfChar]) -> bool {
+    let max_size = members
+        .iter()
+        .filter_map(|&index| {
+            let size = chars[index].font_size;
+            (size.is_finite() && size > 0.0).then_some(size)
+        })
+        .fold(0.0f64, f64::max);
+    let mut letters = 0usize;
+    let mut prose_letters = 0usize;
+    for &index in members {
+        let ch = &chars[index];
+        let Some(c) = char_math_text(ch) else {
+            continue;
+        };
+        if !c.is_alphabetic() {
+            continue;
+        }
+        letters += 1;
+        let upright_plain = !ch.italic
+            && !is_math_font_name(&ch.font_name)
+            && !is_math_symbol_char(c)
+            && ch.font_size >= 0.8 * max_size;
+        if upright_plain {
+            prose_letters += 1;
+        }
+    }
+    prose_letters > 8 || (letters >= 4 && prose_letters as f64 / letters as f64 > 0.35)
+}
+
 fn formula_bbox(members: &[usize], chars: &[PdfChar], width: f64, height: f64) -> Option<BBox> {
     let mut bbox = chars[members[0]].bbox;
     let mut max_size = 0.0f64;
@@ -987,7 +1017,7 @@ fn formula_regions(
                 queue.push(candidate);
             }
         }
-        if overflow || members.len() < 2 {
+        if overflow || members.len() < 2 || formula_is_prose_heavy(&members, chars) {
             continue;
         }
         let Some(region) = formula_bbox(&members, chars, width, height) else {
@@ -1534,6 +1564,83 @@ mod tests {
             !center_inside(region, 109.0, 103.0),
             "prose swallowed: {region:?}"
         );
+    }
+
+    #[test]
+    fn formula_regions_ignores_inline_formula_inside_prose_sentence() {
+        // "where x = y² is 2." — a short sentence with an inline equation and
+        // superscript must stay editable prose, not be absorbed into an image.
+        let mut chars = Vec::new();
+        let mut x = 70.0;
+        for c in "where".chars() {
+            chars.push(fchar(
+                &c.to_string(),
+                [x, 100.0, x + 5.5, 112.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ));
+            x += 5.8;
+        }
+        x += 6.0;
+        chars.push(fchar(
+            "x",
+            [x, 100.0, x + 6.0, 112.0],
+            10.0,
+            "Times New Roman",
+            true,
+        ));
+        x += 7.0;
+        chars.push(fchar(
+            "=",
+            [x, 100.0, x + 9.0, 112.0],
+            10.0,
+            "SymbolMT",
+            false,
+        ));
+        x += 10.0;
+        chars.push(fchar(
+            "y",
+            [x, 100.0, x + 6.0, 112.0],
+            10.0,
+            "Times New Roman",
+            true,
+        ));
+        chars.push(fchar(
+            "2",
+            [x + 7.0, 93.0, x + 12.0, 102.0],
+            7.0,
+            "Times New Roman",
+            false,
+        ));
+        x += 15.0;
+        for c in "is".chars() {
+            chars.push(fchar(
+                &c.to_string(),
+                [x, 100.0, x + 5.5, 112.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ));
+            x += 5.8;
+        }
+        x += 4.0;
+        chars.push(fchar(
+            "2",
+            [x, 100.0, x + 5.5, 112.0],
+            10.0,
+            "Times New Roman",
+            false,
+        ));
+        x += 6.0;
+        chars.push(fchar(
+            ".",
+            [x, 100.0, x + 3.0, 112.0],
+            10.0,
+            "Times New Roman",
+            false,
+        ));
+        assert!(formula_regions(&chars, &[], &[], 595.0, 842.0).is_empty());
     }
 
     #[test]

@@ -360,22 +360,23 @@ impl OcrEngine {
                 rotated_votes += 1;
             }
         }
-        let mut flip =
-            checked > 0 && rotated_votes * 2 > checked && rotated_total > upright_total + 0.30;
-        if checked > 0 && upright_total < 0.15 && rotated_total < 0.15 {
+        let mut flip = recognition_page_flip(checked, rotated_votes, upright_total, rotated_total);
+        if checked >= 3 && upright_total < 0.15 && rotated_total < 0.15 {
             // Recognition has no useful opinion (for example a blank or
             // decorative page); fall back to the orientation classifier.
             let mut classifier_votes = 0usize;
+            let mut classifier_checked = 0usize;
             for b in sample.iter().take(3) {
                 let Some(crop) = crop_box(&upright, *b, up_w, up_h) else {
                     continue;
                 };
+                classifier_checked += 1;
                 let (is_180, _) = self.cls.classify_180(&crop)?;
                 if is_180 {
                     classifier_votes += 1;
                 }
             }
-            flip = classifier_votes * 2 > checked.min(3);
+            flip = classifier_page_flip(classifier_votes, classifier_checked);
         }
         if flip {
             rot = (base_rot + 180) % 360;
@@ -562,6 +563,21 @@ fn candidate_quality(candidate: Option<&(String, f32)>) -> f32 {
     }
     let plausibility = text_plausibility_auto(text);
     confidence.clamp(0.0, 1.0) * (0.35 + 0.65 * plausibility)
+}
+
+/// Page-level 180° flip requires at least three sampled boxes and a 2/3
+/// majority; one or two noisy lines must never rotate the whole page.
+fn recognition_page_flip(
+    checked: usize,
+    rotated_votes: usize,
+    upright_total: f32,
+    rotated_total: f32,
+) -> bool {
+    checked >= 3 && rotated_votes * 2 > checked && rotated_total > upright_total + 0.30
+}
+
+fn classifier_page_flip(classifier_votes: usize, checked: usize) -> bool {
+    checked >= 3 && classifier_votes * 2 > checked
 }
 
 /// Estimate how much a recognized line looks like real text rather than a
@@ -895,6 +911,19 @@ mod tests {
             good_short > bad_short + 0.4,
             "good={good_short} bad={bad_short}"
         );
+    }
+
+    #[test]
+    fn page_orientation_requires_three_lines_and_two_thirds_votes() {
+        assert!(!recognition_page_flip(1, 1, 0.10, 0.90));
+        assert!(!recognition_page_flip(2, 2, 0.10, 0.90));
+        assert!(recognition_page_flip(3, 2, 0.20, 0.90));
+        assert!(!recognition_page_flip(3, 1, 0.20, 0.90));
+        assert!(!recognition_page_flip(5, 2, 0.20, 0.90));
+        assert!(!classifier_page_flip(1, 1));
+        assert!(!classifier_page_flip(2, 2));
+        assert!(classifier_page_flip(2, 3));
+        assert!(!classifier_page_flip(1, 2));
     }
 
     #[test]
