@@ -57,6 +57,11 @@ PPTX / Markdown.
 `Protokol_BD.pdf` — DOCX получен за ~41 с на debug-бинарнике;
 `Mir_Arktici_V-2.pdf` — 370 стр.
 
+Опубликованный CI-ассет `v0.2.4` (2026-12-28): `unidoc-engine-0.2.4-windows-x64.zip`
+— **43 498 939 Б**, SHA-256
+`c93723b68efa133a0cbf201d797172268749d866ce6c1ab083bf79eef4d54ffc`
+(workflow `release.yml` run `52164293364`); SHA закреплён в PdfToAll 0.1.38.
+
 ## Обновление 0.2.3 (качество формул, OCR и таблиц)
 
 Исправления по реальным проблемным документам (`aerodynamics04.pdf`, `plan.pdf`)
