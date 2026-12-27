@@ -675,18 +675,19 @@ fn sample_range(start: f64, end: f64, margin: f64, limit: usize) -> Option<(usiz
 
 impl Masks {
     /// Fraction of rows `y0..=y1` having a vertical-rule pixel within
-    /// `RULE_PROBE_TOL` pixels of `x`.
-    fn vertical_rule_coverage(&self, y0: usize, y1: usize, x: f64) -> f64 {
+    /// `half_window` pixels of `x`.
+    fn vertical_rule_coverage(&self, y0: usize, y1: usize, x: f64, half_window: i64) -> f64 {
         if y1 < y0 || y0 >= self.height {
             return 0.0;
         }
         let xc = x.round() as i64;
+        let half = half_window.max(RULE_PROBE_TOL);
         let end = y1.min(self.height - 1);
         let mut total = 0usize;
         let mut covered = 0usize;
         for y in y0..=end {
             total += 1;
-            for dx in -RULE_PROBE_TOL..=RULE_PROBE_TOL {
+            for dx in -half..=half {
                 let px = xc + dx;
                 if px < 0 || px >= self.width as i64 {
                     continue;
@@ -705,18 +706,19 @@ impl Masks {
     }
 
     /// Fraction of columns `x0..=x1` having a horizontal-rule pixel within
-    /// `RULE_PROBE_TOL` pixels of `y`.
-    fn horizontal_rule_coverage(&self, x0: usize, x1: usize, y: f64) -> f64 {
+    /// `half_window` pixels of `y`.
+    fn horizontal_rule_coverage(&self, x0: usize, x1: usize, y: f64, half_window: i64) -> f64 {
         if x1 < x0 || x0 >= self.width {
             return 0.0;
         }
         let yc = y.round() as i64;
+        let half = half_window.max(RULE_PROBE_TOL);
         let end = x1.min(self.width - 1);
         let mut total = 0usize;
         let mut covered = 0usize;
         for x in x0..=end {
             total += 1;
-            for dy in -RULE_PROBE_TOL..=RULE_PROBE_TOL {
+            for dy in -half..=half {
                 let py = yc + dy;
                 if py < 0 || py >= self.height as i64 {
                     continue;
@@ -758,7 +760,26 @@ fn vertical_rule_present(
     ) else {
         return true;
     };
-    masks.vertical_rule_coverage(y0, y1, grid.col_edges[edge]) >= COVERAGE_MIN
+    // Slanted scans shift the local rule away from the average grid edge by
+    // more than the old fixed ±3px window. Follow the line within the row band,
+    // capped so it cannot reach the neighbouring column boundary.
+    let band_height = (y1.saturating_sub(y0) + 1) as f64;
+    let left_gap = if edge > 0 {
+        (grid.col_edges[edge] - grid.col_edges[edge - 1]).max(1.0)
+    } else {
+        f64::INFINITY
+    };
+    let right_gap = if edge + 1 < grid.col_edges.len() {
+        (grid.col_edges[edge + 1] - grid.col_edges[edge]).max(1.0)
+    } else {
+        f64::INFINITY
+    };
+    let neighbor_cap = (left_gap.min(right_gap) * 0.35)
+        .floor()
+        .max(RULE_PROBE_TOL as f64);
+    let adaptive = (band_height * 0.25).round();
+    let half_window = adaptive.min(neighbor_cap).max(RULE_PROBE_TOL as f64) as i64;
+    masks.vertical_rule_coverage(y0, y1, grid.col_edges[edge], half_window) >= COVERAGE_MIN
 }
 
 /// Share of the x range `[x0, x1]` covered by the internal horizontal rule
@@ -770,7 +791,9 @@ fn horizontal_rule_span(grid: &GridInfo, masks: &Masks, edge: usize, x0: f64, x1
     let Some((xs, xe)) = sample_range(x0, x1, BAND_MARGIN, masks.width) else {
         return 1.0;
     };
-    masks.horizontal_rule_coverage(xs, xe, grid.row_edges[edge])
+    let span_width = (xe.saturating_sub(xs) + 1) as f64;
+    let half_window = ((span_width * 0.01).round() as i64).max(RULE_PROBE_TOL);
+    masks.horizontal_rule_coverage(xs, xe, grid.row_edges[edge], half_window)
 }
 
 struct CellContent {

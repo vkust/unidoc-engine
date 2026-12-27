@@ -49,6 +49,68 @@ fn raster_grids_match_rendered_tables() {
     assert_eq!(grids[1].row_edges.len(), 5);
 }
 
+#[cfg(test)]
+mod skew_regression {
+    use super::*;
+
+    /// A slanted vertical rule shifts ~12px from the average grid edge at the
+    /// top row; the old ±3px probe missed it and collapsed the row into one cell.
+    #[test]
+    fn skewed_grid_keeps_four_columns_in_build_table() {
+        let (w, h) = (400u32, 400u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        let rows = [20u32, 100, 200, 300, 380];
+        let cols = [40.0f64, 120.0, 200.0, 280.0, 360.0];
+        let slant = 0.08f64;
+        for y in 20..=380u32 {
+            for &base in &cols {
+                let x = (base + (f64::from(y) - 20.0) * slant).round() as i32;
+                for dx in -1..=1 {
+                    let px = (x + dx).clamp(0, w as i32 - 1) as u32;
+                    img.put_pixel(px, y, Rgb([0, 0, 0]));
+                }
+            }
+        }
+        for &y in &rows {
+            for x in 40..=390u32 {
+                img.put_pixel(x, y, Rgb([0, 0, 0]));
+                img.put_pixel(x, (y + 1).min(h - 1), Rgb([0, 0, 0]));
+            }
+        }
+        let grids = detect_grids(&img);
+        assert_eq!(grids.len(), 1, "grids={grids:?}");
+        assert_eq!(grids[0].col_edges.len(), 5, "cols={:?}", grids[0].col_edges);
+        let lines = vec![
+            line("A", [55.0, 45.0, 75.0, 65.0]),
+            line("B", [140.0, 45.0, 160.0, 65.0]),
+            line("C", [220.0, 45.0, 240.0, 65.0]),
+            line("D", [300.0, 45.0, 320.0, 65.0]),
+            line("1", [70.0, 135.0, 85.0, 155.0]),
+            line("2", [155.0, 135.0, 170.0, 155.0]),
+            line("3", [240.0, 135.0, 255.0, 155.0]),
+            line("4", [320.0, 135.0, 335.0, 155.0]),
+        ];
+        let ctx = OcrLayoutContext {
+            image: &img,
+            page_width: 400.0,
+            page_height: 400.0,
+            map: RectMap {
+                sx: 1.0,
+                sy: 1.0,
+                ox: 0.0,
+                oy: 0.0,
+            },
+        };
+        let (tables, used) = detect_raster_tables(&img, &lines, &ctx);
+        assert_eq!(tables.len(), 1, "tables={tables:?}");
+        assert_eq!(used.len(), lines.len());
+        let t = tables[0].table.as_ref().unwrap();
+        assert_eq!(t.col_edges.len(), 5);
+        assert_eq!(t.rows[0], vec!["A", "B", "C", "D"]);
+        assert_eq!(t.rows[1], vec!["1", "2", "3", "4"]);
+    }
+}
+
 #[test]
 fn raster_table_merged_cells_and_fill() {
     // 200x100 px: header row spans both columns (vertical divider only in the lower row).
