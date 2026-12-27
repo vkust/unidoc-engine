@@ -686,7 +686,7 @@ fn choose_line_candidate(
         (None, None) => None,
         (None, Some(candidate)) => {
             let plausibility = text_plausibility(&candidate.0, prefer_cyrillic);
-            (plausibility >= 0.35 || candidate.1 >= 0.80).then_some(candidate)
+            (plausibility >= 0.35).then_some(candidate)
         }
         (Some(candidate), None) => Some(candidate),
         (Some(upright), Some(flipped)) => {
@@ -937,8 +937,20 @@ mod tests {
     fn choose_line_candidate_keeps_plausible_upright_over_gibberish_flip() {
         let upright = Some(("коррупции»;".to_string(), 0.42));
         let flipped = Some(("«ии^ddo".to_string(), 0.90));
-        let picked = choose_line_candidate(upright.clone(), flipped, true).unwrap();
-        assert_eq!(picked.0, upright.unwrap().0);
+        let picked = choose_line_candidate(upright, flipped, true).unwrap();
+        assert_eq!(picked.0, "коррупции»;");
+    }
+
+    #[test]
+    fn choose_line_candidate_drops_high_confidence_garbage_without_upright_candidate() {
+        let garbage = Some(("«ии^ddo".to_string(), 0.95));
+        assert!(choose_line_candidate(None, garbage, true).is_none());
+        // A plausible flipped line is still accepted when the upright crop is empty.
+        let plausible = Some(("ОБРАЗЕЦ".to_string(), 0.95));
+        assert_eq!(
+            choose_line_candidate(None, plausible, true).unwrap().0,
+            "ОБРАЗЕЦ"
+        );
     }
 
     #[test]
@@ -957,13 +969,13 @@ mod tests {
     fn choose_line_candidate_requires_margin_and_plausibility() {
         let upright = Some(("коррупции»;".to_string(), 0.55));
         let flipped = Some(("коррупции»;".to_string(), 0.60));
-        let picked = choose_line_candidate(upright.clone(), flipped, true).unwrap();
-        assert_eq!(picked.0, upright.clone().unwrap().0);
+        let picked = choose_line_candidate(upright, flipped, true).unwrap();
+        assert_eq!(picked.0, "коррупции»;");
         // A plausible flip must still beat the upright confidence + margin.
         let low_upright = Some(("коррупции»;".to_string(), 0.40));
         let flip = Some(("предупреждение".to_string(), 0.45));
-        let picked = choose_line_candidate(low_upright.clone(), flip, true).unwrap();
-        assert_eq!(picked.0, low_upright.unwrap().0);
+        let picked = choose_line_candidate(low_upright, flip, true).unwrap();
+        assert_eq!(picked.0, "коррупции»;");
     }
 
     #[test]

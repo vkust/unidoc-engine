@@ -392,7 +392,7 @@ fn collect_segments(primitives: &[GraphicPrimitive]) -> (Vec<Horizontal>, Vec<Ve
                     source,
                 });
             }
-            GraphicKind::Curve => {}
+            GraphicKind::Curve | GraphicKind::Polygon => {}
         }
     }
 
@@ -987,6 +987,7 @@ fn border_style(primitives: &[GraphicPrimitive], bbox: BBox) -> (String, f64) {
                     widths.push(prim.stroke_width);
                 }
             }
+            GraphicKind::Polygon => {}
         }
     }
 
@@ -1715,7 +1716,7 @@ fn is_plot_or_figure_region(primitives: &[GraphicPrimitive], bbox: BBox) -> bool
                     false
                 }
             }
-            GraphicKind::Rect => false,
+            GraphicKind::Rect | GraphicKind::Polygon => false,
         };
         if !noisy {
             continue;

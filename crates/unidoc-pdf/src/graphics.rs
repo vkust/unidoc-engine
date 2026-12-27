@@ -261,6 +261,35 @@ fn emit_subpath(subpath: &SubPath, style: &Style, out: &mut Vec<GraphicPrimitive
         return;
     }
 
+    if !style.fill_color.is_empty() {
+        let polygon = subpath_polygon(subpath);
+        if polygon.len() >= 3 {
+            if let Some(bbox) = bounds_of(&polygon) {
+                let fill_style = Style {
+                    stroke_color: String::new(),
+                    fill_color: style.fill_color.clone(),
+                    stroke_width: 0.0,
+                };
+                out.push(primitive_with_polyline(
+                    GraphicKind::Polygon,
+                    bbox,
+                    &fill_style,
+                    polygon,
+                ));
+            }
+        }
+    }
+
+    if style.stroke_color.is_empty() {
+        // A fill-only path is fully represented by its Polygon above; emitting
+        // per-segment lines would only duplicate its outline for no renderer.
+        return;
+    }
+    let stroke_style = Style {
+        stroke_color: style.stroke_color.clone(),
+        fill_color: String::new(),
+        stroke_width: style.stroke_width,
+    };
     for segment in &subpath.segments {
         match segment {
             SubSegment::Line { from, to } => {
@@ -268,7 +297,7 @@ fn emit_subpath(subpath: &SubPath, style: &Style, out: &mut Vec<GraphicPrimitive
                     out.push(primitive_with_polyline(
                         GraphicKind::Line,
                         bbox,
-                        style,
+                        &stroke_style,
                         vec![*from, *to],
                     ));
                 }
@@ -280,7 +309,7 @@ fn emit_subpath(subpath: &SubPath, style: &Style, out: &mut Vec<GraphicPrimitive
                         out.push(primitive_with_polyline(
                             GraphicKind::Curve,
                             bbox,
-                            style,
+                            &stroke_style,
                             polyline,
                         ));
                     }
@@ -288,6 +317,39 @@ fn emit_subpath(subpath: &SubPath, style: &Style, out: &mut Vec<GraphicPrimitive
             }
         }
     }
+}
+
+/// Closed outline of a non-rectangular sub-path for filled shapes. PDF fill
+/// operators implicitly close open sub-paths, so the start point is appended
+/// when the path does not already end there.
+fn subpath_polygon(subpath: &SubPath) -> Vec<[f64; 2]> {
+    let mut points = vec![subpath.start];
+    for segment in &subpath.segments {
+        match segment {
+            SubSegment::Line { to, .. } => {
+                if !same_point(*points.last().unwrap(), *to) {
+                    points.push(*to);
+                }
+            }
+            SubSegment::Curve {
+                from,
+                points: curve,
+            } => {
+                if !same_point(*points.last().unwrap(), *from) {
+                    points.push(*from);
+                }
+                for &point in &flatten_curve(*from, curve)[1..] {
+                    if !same_point(*points.last().unwrap(), point) {
+                        points.push(point);
+                    }
+                }
+            }
+        }
+    }
+    if points.len() >= 2 && !same_point(*points.last().unwrap(), subpath.start) {
+        points.push(subpath.start);
+    }
+    points
 }
 
 /// Flatten a cubic Bezier segment (`from`, three control/end points) into a
@@ -510,6 +572,60 @@ mod tests {
             .polyline
             .iter()
             .all(|p| p[0] >= -0.001 && p[0] <= 10.001 && p[1] >= -0.001 && p[1] <= 10.001));
+    }
+
+    #[test]
+    fn fill_only_subpath_emits_single_polygon_instead_of_segments() {
+        let style = Style {
+            stroke_color: String::new(),
+            fill_color: "#3366CC".to_string(),
+            stroke_width: 0.0,
+        };
+        let mut triangle = SubPath::new([0.0, 0.0]);
+        triangle.segments = vec![
+            line([0.0, 0.0], [30.0, 0.0]),
+            line([30.0, 0.0], [15.0, 20.0]),
+            line([15.0, 20.0], [0.0, 0.0]),
+        ];
+        triangle.closed = true;
+        let mut primitives = Vec::new();
+        emit_subpath(&triangle, &style, &mut primitives);
+        assert_eq!(primitives.len(), 1);
+        assert_eq!(primitives[0].kind, GraphicKind::Polygon);
+        assert_eq!(primitives[0].fill_color, "#3366CC");
+        assert!(primitives[0].stroke_color.is_empty());
+        assert_eq!(primitives[0].polyline.len(), 4);
+        assert_eq!(primitives[0].polyline[0], [0.0, 0.0]);
+        assert_eq!(*primitives[0].polyline.last().unwrap(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn filled_and_stroked_subpath_keeps_polygon_and_separate_strokes() {
+        let style = Style {
+            stroke_color: "#000000".to_string(),
+            fill_color: "#FFCC00".to_string(),
+            stroke_width: 1.0,
+        };
+        let mut triangle = SubPath::new([0.0, 0.0]);
+        triangle.segments = vec![
+            line([0.0, 0.0], [30.0, 0.0]),
+            line([30.0, 0.0], [15.0, 20.0]),
+            line([15.0, 20.0], [0.0, 0.0]),
+        ];
+        triangle.closed = true;
+        let mut primitives = Vec::new();
+        emit_subpath(&triangle, &style, &mut primitives);
+        assert_eq!(primitives.len(), 4);
+        assert_eq!(primitives[0].kind, GraphicKind::Polygon);
+        assert_eq!(primitives[0].fill_color, "#FFCC00");
+        assert!(primitives[0].stroke_color.is_empty());
+        for stroke in &primitives[1..] {
+            assert_eq!(stroke.kind, GraphicKind::Line);
+            assert_eq!(stroke.stroke_color, "#000000");
+            // Fill is carried once by the polygon; stroke segments must not
+            // make background renderers fill each short segment separately.
+            assert!(stroke.fill_color.is_empty());
+        }
     }
 
     fn line_segment(from: [f64; 2], to: [f64; 2]) -> SubSegment {

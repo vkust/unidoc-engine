@@ -106,6 +106,22 @@ pub fn render_background(
                     }
                 }
             }
+            GraphicKind::Polygon => {
+                // Filled non-rectangular shapes (banners, arrowheads, badges)
+                // carry their exact closed outline as a polyline.
+                if let Some(color) = fill {
+                    if primitive.polyline.len() >= 3 {
+                        draw_filled_polygon(&mut canvas, &primitive.polyline, scale, color);
+                        drew = true;
+                    }
+                }
+                if let Some(color) = stroke {
+                    if primitive.polyline.len() >= 2 {
+                        draw_polyline(&mut canvas, &primitive.polyline, scale, stroke_px, color);
+                        drew = true;
+                    }
+                }
+            }
         }
     }
 
@@ -234,6 +250,64 @@ fn draw_stroked_rect(
     draw_thick_line(canvas, x0, y1, x1, y1, thickness, color);
     draw_thick_line(canvas, x0, y0, x0, y1, thickness, color);
     draw_thick_line(canvas, x1, y0, x1, y1, thickness, color);
+}
+
+/// Fill a closed polygon with the even-odd rule using one scanline per pixel
+/// row. `points` are PDF points (top-left origin), possibly with the closing
+/// vertex repeated.
+fn draw_filled_polygon(canvas: &mut RgbaImage, points: &[[f64; 2]], scale: f64, color: [u8; 4]) {
+    if points.len() < 3 {
+        return;
+    }
+    let scaled: Vec<[f64; 2]> = points
+        .iter()
+        .map(|point| [point[0] * scale, point[1] * scale])
+        .collect();
+    if scaled
+        .iter()
+        .any(|point| !point[0].is_finite() || !point[1].is_finite())
+    {
+        return;
+    }
+    let min_y = scaled
+        .iter()
+        .map(|point| point[1])
+        .fold(f64::INFINITY, f64::min);
+    let max_y = scaled
+        .iter()
+        .map(|point| point[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let height = i64::from(canvas.height());
+    let width = i64::from(canvas.width());
+    let row_start = min_y.floor().max(0.0) as i64;
+    let row_end = (max_y.ceil() as i64 + 1).min(height);
+    let pixel = Rgba(color);
+    let mut crossings: Vec<f64> = Vec::new();
+    for y in row_start..row_end {
+        let py = y as f64 + 0.5;
+        crossings.clear();
+        for index in 0..scaled.len() {
+            let a = scaled[index];
+            let b = scaled[(index + 1) % scaled.len()];
+            let crosses = (a[1] <= py && b[1] > py) || (b[1] <= py && a[1] > py);
+            if crosses {
+                let t = (py - a[1]) / (b[1] - a[1]);
+                crossings.push(a[0] + t * (b[0] - a[0]));
+            }
+        }
+        crossings.sort_by(|a, b| a.total_cmp(b));
+        let mut index = 0;
+        while index + 1 < crossings.len() {
+            // Pixel centers are at x + 0.5; include pixels whose center lies
+            // in the half-open span [left, right).
+            let col_start = ((crossings[index] - 0.5).ceil() as i64).clamp(0, width);
+            let col_end = ((crossings[index + 1] - 0.5).ceil() as i64).clamp(0, width);
+            for x in col_start..col_end {
+                canvas.put_pixel(x as u32, y as u32, pixel);
+            }
+            index += 2;
+        }
+    }
 }
 
 fn draw_polyline(
@@ -393,6 +467,30 @@ mod tests {
             0.0,
         )];
         assert!(render_background(&primitives, &[], 100.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn fill_only_polygon_is_filled_but_bbox_outside_outline_stays_transparent() {
+        let mut triangle = primitive(
+            GraphicKind::Polygon,
+            [10.0, 10.0, 90.0, 90.0],
+            "",
+            "#CC3300",
+            0.0,
+        );
+        triangle.polyline = vec![[10.0, 90.0], [90.0, 90.0], [10.0, 10.0], [10.0, 90.0]];
+        let asset = render_background(&[triangle], &[], 100.0, 100.0).unwrap();
+        let decoded = image::load_from_memory(&asset.data).unwrap().to_rgba8();
+        let scale = 150.0 / 72.0;
+        let sample = |x: f64, y: f64| {
+            let px = (x * scale).round() as u32;
+            let py = (y * scale).round() as u32;
+            decoded.get_pixel(px, py).0
+        };
+        // Inside the lower-left part of the right triangle.
+        assert_eq!(sample(30.0, 80.0), [0xCC, 0x33, 0x00, 255]);
+        // The upper-right corner of the bbox is outside the triangle.
+        assert_eq!(sample(80.0, 20.0)[3], 0);
     }
 
     #[test]

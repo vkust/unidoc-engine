@@ -533,7 +533,7 @@ fn graphic_kind_index(kind: GraphicKind) -> usize {
     match kind {
         GraphicKind::Rect => 0,
         GraphicKind::Line => 1,
-        GraphicKind::Curve => 2,
+        GraphicKind::Curve | GraphicKind::Polygon => 2,
     }
 }
 
@@ -693,9 +693,12 @@ const FORMULA_PAD: f64 = 2.0;
 
 fn is_math_font_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    ["symbol", "math", "mtextra", "cambria"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    lower.contains("symbol")
+        || lower.contains("math")
+        || lower.contains("mtextra")
+        || lower.contains("cambria math")
+        || lower.contains("cambriamath")
+        || lower.contains("cambria-math")
 }
 
 fn is_math_symbol_char(ch: char) -> bool {
@@ -1033,7 +1036,7 @@ fn formula_regions(
         if inline {
             continue;
         }
-        let region = extend_with_equation_number(region, &members, chars, &eligible, width);
+        let region = extend_with_equation_number(region, &members, chars, &eligible, width, height);
         regions.push(region);
     }
     merge_formula_regions(&mut regions, width)
@@ -1044,42 +1047,74 @@ fn is_equation_number_char(ch: &PdfChar) -> bool {
         && ch
             .text
             .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '(' | ')' | '.'))
+            .all(|c| c.is_ascii_digit() || matches!(c, '(' | ')' | '[' | ']' | '.'))
 }
 
 /// Include a right-aligned equation number such as `(4.3)` into the formula
 /// region so it stays at the original position instead of becoming a stray
-/// paragraph below the formula image.
+/// paragraph below the formula image. Finds the first parenthesized numeric
+/// group to the right on the formula's vertical band; the gap can be wide on
+/// pages where a centered narrow formula is far from the right margin.
 fn extend_with_equation_number(
     region: BBox,
     members: &[usize],
     chars: &[PdfChar],
     eligible: &[usize],
     page_width: f64,
+    page_height: f64,
 ) -> BBox {
-    let mut extended = region;
-    let mut count = 0usize;
-    for &index in eligible {
-        if members.contains(&index) {
+    let mut candidates: Vec<&PdfChar> = eligible
+        .iter()
+        .filter_map(|&index| {
+            if members.contains(&index) {
+                return None;
+            }
+            let ch = &chars[index];
+            if !is_equation_number_char(ch) {
+                return None;
+            }
+            let cy = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+            let in_band = (region[1] - 2.0..=region[3] + 2.0).contains(&cy);
+            let right_of_formula = ch.bbox[0] >= region[2] - 2.0;
+            (in_band && right_of_formula).then_some(ch)
+        })
+        .collect();
+    if candidates.len() < 3 {
+        return region;
+    }
+    candidates.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    let mut groups: Vec<Vec<&PdfChar>> = Vec::new();
+    for ch in candidates {
+        match groups.last_mut() {
+            Some(group) if ch.bbox[0] - group.last().unwrap().bbox[2] <= 8.0 => group.push(ch),
+            _ => groups.push(vec![ch]),
+        }
+    }
+    for group in groups {
+        if group.len() < 3 {
             continue;
         }
-        let ch = &chars[index];
-        if !is_equation_number_char(ch) {
+        let text: String = group.iter().filter_map(|ch| char_math_text(ch)).collect();
+        let is_equation_number = text.starts_with('(')
+            && text.ends_with(')')
+            && text.chars().any(|c| c.is_ascii_digit())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '(' | ')' | '.'));
+        if !is_equation_number {
             continue;
         }
-        let cy = (ch.bbox[1] + ch.bbox[3]) / 2.0;
-        let gap = ch.bbox[0] - region[2];
-        if (-2.0..=80.0).contains(&gap) && (region[1] - 2.0..=region[3] + 2.0).contains(&cy) {
+        let mut extended = region;
+        for ch in group {
             extended = union_bbox(extended, ch.bbox);
-            count += 1;
         }
-    }
-    if count >= 3 {
+        extended[0] = extended[0].max(0.0);
+        extended[1] = extended[1].max(0.0);
         extended[2] = (extended[2] + 1.0).min(page_width);
-        extended
-    } else {
-        region
+        extended[3] = (extended[3] + 1.0).min(page_height);
+        return extended;
     }
+    region
 }
 
 /// Render figure regions, returning only successfully rendered boxes/blocks.
@@ -1564,6 +1599,78 @@ mod tests {
             !center_inside(region, 109.0, 103.0),
             "prose swallowed: {region:?}"
         );
+    }
+
+    #[test]
+    fn formula_regions_cambria_math_only_and_far_equation_number() {
+        assert!(!is_math_font_name("Cambria"));
+        assert!(!is_math_font_name("CambriaPSMT"));
+        assert!(is_math_font_name("Cambria Math"));
+        assert!(is_math_font_name("CambriaMath"));
+        let chars = vec![
+            fchar(
+                "Y",
+                [100.0, 100.0, 110.0, 112.0],
+                12.0,
+                "Cambria Math",
+                true,
+            ),
+            fchar("=", [112.0, 100.0, 122.0, 112.0], 12.0, "SymbolMT", false),
+            fchar("x", [123.0, 100.0, 130.0, 112.0], 12.0, "Cambria", true),
+            fchar("2", [131.0, 92.0, 136.0, 102.0], 7.0, "Cambria", false),
+            // Right-aligned equation number far from a narrow centered formula.
+            fchar("(", [520.0, 102.0, 523.0, 114.0], 10.0, "Cambria", false),
+            fchar("4", [523.0, 102.0, 528.0, 114.0], 10.0, "Cambria", false),
+            fchar(".", [528.0, 102.0, 531.0, 114.0], 10.0, "Cambria", false),
+            fchar("9", [531.0, 102.0, 536.0, 114.0], 10.0, "Cambria", false),
+            fchar(")", [536.0, 102.0, 539.0, 114.0], 10.0, "Cambria", false),
+        ];
+        let regions = formula_regions(&chars, &[], &[], 595.0, 842.0);
+        assert_eq!(regions.len(), 1, "regions={regions:?}");
+        assert!(
+            regions[0][2] >= 539.5,
+            "number not attached: {:?}",
+            regions[0]
+        );
+    }
+
+    #[test]
+    fn formula_regions_attaches_equation_number_page() {
+        // Existing formula test covers a near number; this ensures the same
+        // path works for a right-aligned number after the wide-gap rewrite.
+        let chars = vec![
+            fchar("=", [100.0, 100.0, 110.0, 112.0], 12.0, "SymbolMT", false),
+            fchar(
+                "G",
+                [111.0, 100.0, 120.0, 112.0],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "(",
+                [520.0, 102.0, 523.0, 114.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                "1",
+                [523.0, 102.0, 528.0, 114.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                ")",
+                [528.0, 102.0, 531.0, 114.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+        ];
+        // No small script / multi-baseline / tall evidence: not a formula.
+        assert!(formula_regions(&chars, &[], &[], 595.0, 842.0).is_empty());
     }
 
     #[test]

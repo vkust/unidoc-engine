@@ -53,6 +53,62 @@ fn raster_grids_match_rendered_tables() {
 mod skew_regression {
     use super::*;
 
+    /// Tall table with many short rows and a larger total skew: the top row's
+    /// rule is ~20px away from the averaged grid edge, larger than 25% of the
+    /// 44px row height. The adaptive window must follow the table-wide skew.
+    #[test]
+    fn tall_skewed_table_keeps_top_row_columns() {
+        let (w, h) = (400u32, 500u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
+        let rows: Vec<u32> = (0..=10).map(|i| 20 + i * 44).collect();
+        let cols = [40.0f64, 120.0, 200.0, 280.0, 360.0];
+        let slant = 0.08f64;
+        for y in 20..=460u32 {
+            for &base in &cols {
+                let x = (base + (f64::from(y) - 20.0) * slant).round() as i32;
+                for dx in -1..=1 {
+                    let px = (x + dx).clamp(0, w as i32 - 1) as u32;
+                    img.put_pixel(px, y, Rgb([0, 0, 0]));
+                }
+            }
+        }
+        for &y in &rows {
+            for x in 40..=399u32 {
+                img.put_pixel(x, y, Rgb([0, 0, 0]));
+                img.put_pixel(x, (y + 1).min(h - 1), Rgb([0, 0, 0]));
+            }
+        }
+        let grids = detect_grids(&img);
+        assert_eq!(grids.len(), 1, "grids={grids:?}");
+        let lines = vec![
+            line("A", [55.0, 32.0, 75.0, 52.0]),
+            line("B", [140.0, 32.0, 160.0, 52.0]),
+            line("C", [220.0, 32.0, 240.0, 52.0]),
+            line("D", [300.0, 32.0, 320.0, 52.0]),
+            line("1", [60.0, 76.0, 75.0, 96.0]),
+            line("2", [145.0, 76.0, 160.0, 96.0]),
+            line("3", [225.0, 76.0, 240.0, 96.0]),
+            line("4", [305.0, 76.0, 320.0, 96.0]),
+        ];
+        let ctx = OcrLayoutContext {
+            image: &img,
+            page_width: 400.0,
+            page_height: 500.0,
+            map: RectMap {
+                sx: 1.0,
+                sy: 1.0,
+                ox: 0.0,
+                oy: 0.0,
+            },
+        };
+        let (tables, _used) = detect_raster_tables(&img, &lines, &ctx);
+        assert_eq!(tables.len(), 1, "tables={tables:?}");
+        let t = tables[0].table.as_ref().unwrap();
+        assert_eq!(t.col_edges.len(), 5);
+        assert_eq!(t.rows[0], vec!["A", "B", "C", "D"]);
+        assert_eq!(t.rows[1], vec!["1", "2", "3", "4"]);
+    }
+
     /// A slanted vertical rule shifts ~12px from the average grid edge at the
     /// top row; the old ±3px probe missed it and collapsed the row into one cell.
     #[test]

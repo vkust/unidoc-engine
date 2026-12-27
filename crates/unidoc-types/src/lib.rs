@@ -67,6 +67,8 @@ pub enum GraphicKind {
     Rect,
     /// A curved (cubic Bézier) segment.
     Curve,
+    /// A closed filled polygon built from a non-rectangular sub-path.
+    Polygon,
 }
 
 /// A vector primitive in page coordinates.
@@ -83,8 +85,9 @@ pub struct GraphicPrimitive {
     /// Stroke width in PDF points; `0.0` when the primitive is not stroked.
     pub stroke_width: f64,
     /// Exact segment geometry in PDF points (top-left origin): two points for a
-    /// straight line, a flattened polyline for a Bezier curve, empty for Rect.
-    /// Background rendering uses this instead of guessing from `bbox`.
+    /// straight line, a flattened polyline for a Bezier curve or filled
+    /// polygon, empty for Rect. Background rendering uses this instead of
+    /// guessing from `bbox`.
     pub polyline: Vec<[f64; 2]>,
 }
 

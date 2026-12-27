@@ -774,11 +774,19 @@ fn vertical_rule_present(
     } else {
         f64::INFINITY
     };
-    let neighbor_cap = (left_gap.min(right_gap) * 0.35)
+    let neighbor_cap = (left_gap.min(right_gap) * 0.45)
         .floor()
         .max(RULE_PROBE_TOL as f64);
     let adaptive = (band_height * 0.25).round();
-    let half_window = adaptive.min(neighbor_cap).max(RULE_PROBE_TOL as f64) as i64;
+    // A tall table can accumulate skew across many short rows; the top/bottom
+    // rule is farther from the averaged grid edge than 25% of one row height.
+    let table_height = grid.row_edges.last().copied().unwrap_or(0.0).max(0.0)
+        - grid.row_edges.first().copied().unwrap_or(0.0).max(0.0);
+    let table_skew = (table_height * 0.08).round();
+    let half_window = adaptive
+        .max(table_skew)
+        .min(neighbor_cap)
+        .max(RULE_PROBE_TOL as f64) as i64;
     masks.vertical_rule_coverage(y0, y1, grid.col_edges[edge], half_window) >= COVERAGE_MIN
 }
 
@@ -792,7 +800,12 @@ fn horizontal_rule_span(grid: &GridInfo, masks: &Masks, edge: usize, x0: f64, x1
         return 1.0;
     };
     let span_width = (xe.saturating_sub(xs) + 1) as f64;
-    let half_window = ((span_width * 0.01).round() as i64).max(RULE_PROBE_TOL);
+    let row_gap = (grid.row_edges[edge] - grid.row_edges[edge - 1])
+        .min(grid.row_edges[edge + 1] - grid.row_edges[edge])
+        .max(1.0);
+    let row_cap = (row_gap * 0.45).floor().max(RULE_PROBE_TOL as f64);
+    let adaptive = (span_width * 0.01).round().max(RULE_PROBE_TOL as f64);
+    let half_window = adaptive.min(row_cap).max(RULE_PROBE_TOL as f64) as i64;
     masks.horizontal_rule_coverage(xs, xe, grid.row_edges[edge], half_window)
 }
 
