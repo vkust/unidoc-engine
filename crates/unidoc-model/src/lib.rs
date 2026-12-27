@@ -11,6 +11,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+mod ocr_text;
+pub use ocr_text::normalize_ocr_line_text;
+
 /// PDF-point bounding box: `[x0, top, x1, bottom]` (top-left origin).
 pub type BBox = [f64; 4];
 

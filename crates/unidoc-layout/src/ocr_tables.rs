@@ -275,6 +275,113 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_cyrillic_letter(ch: char) -> bool {
+    matches!(ch, 'А'..='я' | 'Ё' | 'ё')
+}
+
+/// Latin letters that OCR commonly substitutes for Cyrillic homoglyphs in
+/// otherwise Cyrillic words (`Дiректор`, `МАOУ`).
+fn cyrillic_homoglyph(ch: char) -> Option<char> {
+    Some(match ch {
+        'A' => 'А',
+        'B' => 'В',
+        'C' => 'С',
+        'D' => 'Д',
+        'E' => 'Е',
+        'H' => 'Н',
+        'I' => 'И',
+        'K' => 'К',
+        'M' => 'М',
+        'N' => 'Н',
+        'O' => 'О',
+        'P' => 'Р',
+        'T' => 'Т',
+        'X' => 'Х',
+        'Y' => 'У',
+        'a' => 'а',
+        'c' => 'с',
+        'e' => 'е',
+        'h' => 'н',
+        'i' => 'и',
+        'k' => 'к',
+        'm' => 'м',
+        'o' => 'о',
+        'p' => 'р',
+        'r' => 'р',
+        't' => 'т',
+        'x' => 'х',
+        'y' => 'у',
+        _ => return None,
+    })
+}
+
+fn normalize_cyrillic_homoglyphs(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            let cyrillic = token.chars().filter(|&ch| is_cyrillic_letter(ch)).count();
+            let latin: Vec<char> = token
+                .chars()
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .collect();
+            if cyrillic < 2
+                || latin.is_empty()
+                || latin.iter().any(|&ch| cyrillic_homoglyph(ch).is_none())
+            {
+                return token.to_string();
+            }
+            token
+                .chars()
+                .map(|ch| cyrillic_homoglyph(ch).unwrap_or(ch))
+                .collect()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Clean OCR table-cell line artifacts: a vertical rule at the cell edge is
+/// often read as a trailing `|` (sometimes plus one stray lowercase letter
+/// from the neighbouring column) or a leading unmatched `[`/`X|` fragment.
+fn clean_ocr_cell_line(text: &str) -> String {
+    let mut cleaned = collapse_whitespace(text);
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    if matches!(cleaned.as_str(), "No" | "No.") {
+        return "№".to_string();
+    }
+    if cleaned.starts_with('[') && !cleaned.contains(']') {
+        cleaned = cleaned[1..].trim_start().to_string();
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() >= 3 && chars[0].is_alphabetic() && chars[1] == '|' && chars[2].is_whitespace() {
+        cleaned = chars[2..]
+            .iter()
+            .collect::<String>()
+            .trim_start()
+            .to_string();
+    }
+    if let Some(pos) = cleaned.rfind('|') {
+        let head = cleaned[..pos].trim_end();
+        let tail = cleaned[pos + 1..].trim();
+        let tail_count = tail.chars().count();
+        let head_last_is_letter = head.chars().last().is_some_and(|ch| ch.is_alphabetic());
+        let tail_is_single_lower = tail_count == 1
+            && tail
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphabetic() && ch.is_lowercase());
+        let strip = if tail_count == 0 {
+            !cleaned.trim_start().starts_with('|')
+        } else {
+            tail_is_single_lower && head_last_is_letter
+        };
+        if strip {
+            cleaned = head.to_string();
+        }
+    }
+    normalize_cyrillic_homoglyphs(&cleaned)
+}
+
 /// Horizontal runs of at least `min_len` ink pixels, plus the mask of ink
 /// pixels belonging to horizontal runs short enough to be a vertical stroke.
 fn build_horizontal_masks(
@@ -854,7 +961,7 @@ fn build_cell_content(
         .iter()
         .filter_map(|&index| {
             let line = lines.get(index)?;
-            let text = collapse_whitespace(&line.text);
+            let text = clean_ocr_cell_line(&line.text);
             if text.is_empty() || !line.bbox.iter().all(|value| value.is_finite()) {
                 return None;
             }
@@ -1141,7 +1248,8 @@ fn assemble_table(
             ctx,
             (!fill.is_empty()).then_some(fill.as_str()),
         );
-        let (raw_align, pad_left, pad_right, left_gap, right_gap) = if content.has_items {
+        let (mut raw_align, mut pad_left, mut pad_right, left_gap, right_gap) = if content.has_items
+        {
             let left_gap = (content.min_x - cell_x0).max(0.0);
             let right_gap = (cell_x1 - content.max_x).max(0.0);
             if (left_gap - right_gap).abs() <= (width_px * 0.12).max(4.0) {
@@ -1166,6 +1274,25 @@ fn assemble_table(
         } else {
             ("left", PAD_DEFAULT, PAD_DEFAULT, 0.0, 0.0)
         };
+        if content.has_items {
+            if let Some(inferred) = infer_cell_alignment(lines, &cell.items) {
+                raw_align = inferred;
+                match inferred {
+                    "center" => {
+                        pad_left = PAD_DEFAULT;
+                        pad_right = PAD_DEFAULT;
+                    }
+                    "right" => {
+                        pad_left = PAD_DEFAULT;
+                        pad_right = (right_gap * scale_x).min(PAD_MAX);
+                    }
+                    _ => {
+                        pad_left = (left_gap * scale_x).min(PAD_MAX);
+                        pad_right = PAD_DEFAULT;
+                    }
+                }
+            }
+        }
         let (pad_top, pad_bottom) = if content.has_items {
             (
                 ((content.min_y - cell_y0).max(0.0) * scale_y).min(PAD_MAX),
@@ -1240,7 +1367,36 @@ fn assemble_table(
             }
         }
     } else {
-        for (col, gaps) in &column_gaps {
+        for col in 0..n_cols {
+            // Vote from per-cell alignment inferred from line edges first:
+            // a wide left-aligned line filling the cell can otherwise look
+            // right-aligned by bbox gaps on several rows.
+            let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut total = 0usize;
+            for entry in &entries {
+                if entry.col != col
+                    || entry.col_end != col + 1
+                    || entry.row_end != entry.row + 1
+                    || header_rows.contains(&entry.row)
+                    || entry.text.trim().is_empty()
+                {
+                    continue;
+                }
+                *votes.entry(entry.align.as_str()).or_default() += 1;
+                total += 1;
+            }
+            if total >= 2 {
+                if let Some((align, _)) = votes
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                {
+                    column_align.insert(col, align.to_string());
+                }
+                continue;
+            }
+            let Some(gaps) = column_gaps.get(&col) else {
+                continue;
+            };
             let body: Vec<(f64, f64)> = gaps
                 .iter()
                 .filter(|(row, _, _)| !header_rows.contains(row))
@@ -1252,11 +1408,11 @@ fn assemble_table(
             let left_med = median_f64(body.iter().map(|gap| gap.0).collect());
             let right_med = median_f64(body.iter().map(|gap| gap.1).collect());
             if left_med <= 0.09 && right_med >= left_med * 1.5 {
-                column_align.insert(*col, "left".to_string());
+                column_align.insert(col, "left".to_string());
             } else if right_med <= 0.09 && left_med >= right_med * 1.5 {
-                column_align.insert(*col, "right".to_string());
+                column_align.insert(col, "right".to_string());
             } else if (left_med - right_med).abs() <= 0.12 {
-                column_align.insert(*col, "center".to_string());
+                column_align.insert(col, "center".to_string());
             }
         }
     }
@@ -1346,6 +1502,61 @@ fn assemble_table(
     let mut block = Block::new(BlockKind::Table, table_bbox);
     block.table = Some(table);
     Some(block)
+}
+
+/// Infer cell alignment from multiple visual lines of the cell: left-aligned
+/// lines share x0, right-aligned share x1, centered share the center. The
+/// overall bbox-gap heuristic can't distinguish a wide left-aligned line
+/// nearly filling the cell from a right-aligned one.
+fn infer_cell_alignment(lines: &[OcrLineInput], items: &[usize]) -> Option<&'static str> {
+    let mut starts: Vec<f64> = Vec::new();
+    let mut ends: Vec<f64> = Vec::new();
+    let mut centers: Vec<f64> = Vec::new();
+    for &index in items {
+        let Some(line) = lines.get(index) else {
+            continue;
+        };
+        let bb = line.bbox;
+        if !bb.iter().all(|value| value.is_finite()) || bb[2] <= bb[0] {
+            continue;
+        }
+        starts.push(bb[0]);
+        ends.push(bb[2]);
+        centers.push((bb[0] + bb[2]) / 2.0);
+    }
+    if starts.len() < 2 {
+        return None;
+    }
+    let spread = |values: &[f64]| {
+        values.iter().fold(f64::NEG_INFINITY, |a, v| a.max(*v))
+            - values.iter().fold(f64::INFINITY, |a, v| a.min(*v))
+    };
+    let left_spread = spread(&starts);
+    let right_spread = spread(&ends);
+    let center_spread = spread(&centers);
+    let tol = 4.0;
+    if left_spread <= tol && right_spread > left_spread + 2.0 {
+        return Some("left");
+    }
+    if right_spread <= tol && left_spread > right_spread + 2.0 {
+        return Some("right");
+    }
+    if center_spread <= tol
+        && left_spread > center_spread + 2.0
+        && right_spread > center_spread + 2.0
+    {
+        return Some("center");
+    }
+    if left_spread + 2.0 < right_spread && left_spread + 2.0 < center_spread {
+        return Some("left");
+    }
+    if right_spread + 2.0 < left_spread && right_spread + 2.0 < center_spread {
+        return Some("right");
+    }
+    if center_spread + 2.0 < left_spread && center_spread + 2.0 < right_spread {
+        return Some("center");
+    }
+    None
 }
 
 fn build_table(
@@ -1565,7 +1776,7 @@ fn cell_text(lines: &[OcrLineInput], indices: &[usize]) -> String {
     indices
         .iter()
         .filter_map(|&index| lines.get(index))
-        .map(|line| collapse_whitespace(&line.text))
+        .map(|line| clean_ocr_cell_line(&line.text))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -2528,4 +2739,77 @@ pub fn detect_raster_tables(
         .filter_map(|(index, &used)| used.then_some(index))
         .collect();
     (blocks, used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_alignment_inferred_from_line_edges() {
+        let input = |text: &str, bbox: BBox| OcrLineInput {
+            text: text.to_string(),
+            bbox,
+            quad: [
+                [bbox[0], bbox[1]],
+                [bbox[2], bbox[1]],
+                [bbox[2], bbox[3]],
+                [bbox[0], bbox[3]],
+            ],
+            angle: 0.0,
+            confidence: 0.9,
+        };
+        let left = vec![
+            input("Разработка", [120.0, 100.0, 280.0, 114.0]),
+            input("Плана", [120.0, 115.0, 180.0, 129.0]),
+            input("коррупции", [120.0, 130.0, 250.0, 144.0]),
+        ];
+        assert_eq!(infer_cell_alignment(&left, &[0, 1, 2]), Some("left"));
+        let center = vec![
+            input("Мероприятия", [180.0, 100.0, 300.0, 114.0]),
+            input("Сроки", [200.0, 115.0, 280.0, 129.0]),
+        ];
+        assert_eq!(infer_cell_alignment(&center, &[0, 1]), Some("center"));
+        let right = vec![
+            input("Директор", [200.0, 100.0, 300.0, 114.0]),
+            input("по кадрам", [210.0, 115.0, 300.0, 129.0]),
+        ];
+        assert_eq!(infer_cell_alignment(&right, &[0, 1]), Some("right"));
+        assert_eq!(infer_cell_alignment(&left[..1], &[0]), None);
+    }
+
+    #[test]
+    fn cell_line_strips_border_artifacts_and_fixes_homoglyphs() {
+        // Trailing rule + stray letter from the neighbouring column.
+        assert_eq!(
+            clean_ocr_cell_line("Организация личного приема|п"),
+            "Организация личного приема"
+        );
+        assert_eq!(
+            clean_ocr_cell_line("Размещение на сайте школы|я"),
+            "Размещение на сайте школы"
+        );
+        assert_eq!(
+            clean_ocr_cell_line("деятельности по реализации|"),
+            "деятельности по реализации"
+        );
+        // Leading unmatched bracket, leading stray `а| ` and trailing pipe.
+        assert_eq!(clean_ocr_cell_line("[специалист по"), "специалист по");
+        assert_eq!(
+            clean_ocr_cell_line("а| по графику в течение года |"),
+            "по графику в течение года"
+        );
+        // Latin homoglyphs inside Cyrillic words.
+        assert_eq!(clean_ocr_cell_line("Дiректор"), "Директор");
+        assert_eq!(clean_ocr_cell_line("Diректor"), "Директор");
+        assert_eq!(
+            clean_ocr_cell_line("реализация в МАOУ СОШ № 1"),
+            "реализация в МАОУ СОШ № 1"
+        );
+        // Legitimate bracketed citations and mixed Latin+digit tokens survive.
+        assert_eq!(clean_ocr_cell_line("[1]"), "[1]");
+        assert_eq!(clean_ocr_cell_line("PDF-файл"), "PDF-файл");
+        assert_eq!(clean_ocr_cell_line("п. 273-Ф3"), "п. 273-Ф3");
+        assert_eq!(clean_ocr_cell_line("No"), "№");
+    }
 }

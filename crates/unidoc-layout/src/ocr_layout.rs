@@ -9,7 +9,7 @@
 //! paragraph and list rules as digital pages and never set `ocr_line`.
 
 use image::RgbImage;
-use unidoc_model::{BBox, Block, TextLine, TextRun};
+use unidoc_model::{normalize_ocr_line_text, BBox, Block, TextLine, TextRun};
 
 use crate::blocks::{
     body_size, classify_lines, looks_like_heading_text, match_list_marker, HEADING_RATIO,
@@ -30,13 +30,14 @@ const MERGE_VERTICAL_OVERLAP: f64 = 0.5;
 const MERGE_GAP_RATIO: f64 = 0.8;
 /// Relative tolerance around the page body size within which estimated OCR
 /// line sizes are snapped to the body size. Detection box heights (and thus
-/// height-derived size estimates) of same-font lines vary by up to ~15%;
+/// height-derived size estimates) of same-font lines vary by up to ~40% on
+/// short/low-glyph lines (e.g. "актов»;");
 /// without snapping, paragraph grouping splits at random lines and reading
 /// order puts the orphaned line after the whole paragraph. Heading candidates
 /// (bold, list/heading markers, text context or size above
 /// [`HEADING_RATIO`]) are never snapped: a 12 pt heading on a 10 pt page sits
 /// inside this band and would otherwise be demoted to body text.
-const BODY_SIZE_SNAP_TOLERANCE: f64 = 0.25;
+const BODY_SIZE_SNAP_TOLERANCE: f64 = 0.40;
 
 /// Luma below which a pixel counts as dark ink (same threshold as
 /// `ocr_layout.py::_style_stats`).
@@ -153,12 +154,19 @@ fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
+/// DBNet unclipping expands each detected line box well beyond the glyph
+/// height (roughly 4/3 of the font size on typical scans). Calibration on
+/// real scans (Arial word widths against source PDFs) puts the font em at
+/// ~0.65 of the detector box height; `height / 0.9` overestimated by ~1.7x,
+/// which made flow DOCX wrap/overlap lines via aggressive negative tracking.
+const OCR_BOX_TO_FONT_SIZE: f64 = 0.65;
+
 fn estimate_font_size(pixel_bbox: BBox, map: &RectMap) -> f64 {
     let height = pixel_bbox[3] - pixel_bbox[1];
     if !height.is_finite() || height <= 0.0 || !map.sy.is_finite() || map.sy <= 0.0 {
         return 0.0;
     }
-    round1(height * map.sy / 0.9)
+    round1(height * map.sy * OCR_BOX_TO_FONT_SIZE)
 }
 
 fn pixel_luma(pixel: &image::Rgb<u8>) -> f64 {
@@ -701,10 +709,15 @@ fn union_bbox(a: BBox, b: BBox) -> BBox {
 /// to be fragments of one detected line (split by the detector at wide
 /// spaces or punctuation). Vertical overlap must be substantial and the
 /// horizontal gap no wider than [`MERGE_GAP_RATIO`] of the smaller height.
-fn boxes_form_one_line(a: BBox, b: BBox) -> bool {
+fn boxes_form_one_line(a: BBox, b: BBox, max_gap_ratio: f64) -> bool {
     let height_a = (a[3] - a[1]).max(0.0);
     let height_b = (b[3] - b[1]).max(0.0);
     if height_a <= 0.0 || height_b <= 0.0 {
+        return false;
+    }
+    // Do not attach a tiny stray line (e.g. a misread slash/period) to a
+    // normal text line even when their baselines overlap.
+    if height_a.max(height_b) / height_a.min(height_b) > 2.0 {
         return false;
     }
     let overlap = a[3].min(b[3]) - a[1].max(b[1]);
@@ -712,7 +725,68 @@ fn boxes_form_one_line(a: BBox, b: BBox) -> bool {
         return false;
     }
     let gap = (b[0] - a[2]).max(a[0] - b[2]).max(0.0);
-    gap <= MERGE_GAP_RATIO * height_a.min(height_b)
+    gap <= max_gap_ratio * height_a.min(height_b)
+}
+
+/// Whether all boxes appear in one text column rather than two or more
+/// columns separated by a persistent vertical gutter.
+///
+/// Justified single-column scans can split one visual line into word boxes
+/// with gaps of 1-2 line heights; merging those fragments needs a larger gap
+/// allowance than the conservative default. Two-column pages have a vertical
+/// strip covered by at most one line (often only a full-width title) across
+/// most of their height, so we keep the strict gap there.
+fn is_single_column_layout(lines: &[OcrLineInput]) -> bool {
+    const BINS: usize = 100;
+    const MIN_GUTTER_BINS: usize = 3;
+    let spans: Vec<(f64, f64)> = lines
+        .iter()
+        .filter(|line| {
+            !line.text.trim().is_empty()
+                && line.bbox[0].is_finite()
+                && line.bbox[2].is_finite()
+                && line.bbox[2] > line.bbox[0]
+        })
+        .map(|line| (line.bbox[0], line.bbox[2]))
+        .collect();
+    if spans.len() < 4 {
+        return true;
+    }
+    let min_x = spans
+        .iter()
+        .map(|span| span.0)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = spans
+        .iter()
+        .map(|span| span.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let width = max_x - min_x;
+    if !(width.is_finite() && width > 0.0) {
+        return true;
+    }
+    let mut occupancy = [0usize; BINS];
+    for (x0, x1) in spans {
+        let start = (((x0 - min_x) / width) * (BINS - 1) as f64)
+            .floor()
+            .clamp(0.0, (BINS - 1) as f64) as usize;
+        let end = (((x1 - min_x) / width) * (BINS - 1) as f64)
+            .floor()
+            .clamp(start as f64, (BINS - 1) as f64) as usize;
+        for slot in &mut occupancy[start..=end] {
+            *slot += 1;
+        }
+    }
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for &count in &occupancy[4..BINS - 4] {
+        if count <= 1 {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest < MIN_GUTTER_BINS
 }
 
 /// Join the text of two boxes of one visual line. A trailing hyphen (word
@@ -742,6 +816,11 @@ fn join_line_text(left: &str, right: &str) -> String {
 /// formed transitively (any two groups of one line with a small gap merge),
 /// ordered left to right, and the merged lines are returned top to bottom.
 pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
+    let max_gap_ratio = if is_single_column_layout(lines) {
+        2.5
+    } else {
+        MERGE_GAP_RATIO
+    };
     let mut order: Vec<usize> = (0..lines.len())
         .filter(|&index| !lines[index].text.trim().is_empty())
         .collect();
@@ -762,7 +841,7 @@ pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
                 if groups[j].is_empty() {
                     continue;
                 }
-                if boxes_form_one_line(bboxes[i], bboxes[j]) {
+                if boxes_form_one_line(bboxes[i], bboxes[j], max_gap_ratio) {
                     let members = std::mem::take(&mut groups[j]);
                     groups[i].extend(members);
                     bboxes[i] = union_bbox(bboxes[i], bboxes[j]);
@@ -803,6 +882,7 @@ pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
             confidence += f64::from(line.confidence) * chars as f64;
             weight += chars;
         }
+        let text = normalize_ocr_line_text(&text);
         merged.push(OcrLineInput {
             text,
             bbox,
@@ -821,6 +901,30 @@ pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
             .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
     });
     merged
+}
+
+/// Drop tiny single-glyph OCR lines (a misread slash `/` or stray punctuation
+/// between signature lines) that are far smaller than the page's text lines.
+fn drop_tiny_noise_lines(lines: &mut Vec<OcrLineInput>) {
+    let heights: Vec<f64> = lines
+        .iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .map(|line| (line.bbox[3] - line.bbox[1]).max(0.0))
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .collect();
+    if heights.len() < 5 {
+        return;
+    }
+    let mut sorted = heights;
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[sorted.len() / 2];
+    lines.retain(|line| {
+        let chars = line.text.trim().chars().count();
+        let height = (line.bbox[3] - line.bbox[1]).max(0.0);
+        // Tiny short boxes (<= 3 chars) are stray punctuation, bullet dots or
+        // hallucinated fragments like `c`/`cYl`, not real lines of text.
+        !(chars <= 3 && height < median * 0.55)
+    });
 }
 
 /// True when `lines[index]` is vertically separated from every line that
@@ -930,7 +1034,8 @@ pub(crate) fn line_rotation(line: &OcrLineInput) -> f64 {
 /// grouping does not split same-font lines at detection-height noise. Lines
 /// keep their input order; [`ocr_blocks`] groups them into logical blocks.
 pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<TextLine> {
-    let merged = merge_ocr_lines(lines);
+    let mut merged = merge_ocr_lines(lines);
+    drop_tiny_noise_lines(&mut merged);
     let mut prepared: Vec<(&OcrLineInput, Option<CropStats>)> = Vec::with_capacity(merged.len());
     let mut e1_values: Vec<f64> = Vec::new();
     for line in &merged {
@@ -1033,7 +1138,8 @@ mod tests {
         assert!(!style.bold);
         assert!(!style.italic);
         assert_eq!(style.color, "#000000");
-        assert_eq!(style.font_size, 10.0);
+        // 18 px * 0.5 pt/px * 0.65 box-to-font factor.
+        assert_eq!(style.font_size, 5.9);
     }
 
     #[test]
@@ -1143,7 +1249,7 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(
             merged[0].text,
-            "137–167-M И заседаниях, состоявшихся, соответственно,"
+            "137–167-M и заседаниях, состоявшихся, соответственно,"
         );
         assert_eq!(
             merged[0].bbox,
@@ -1179,5 +1285,80 @@ mod tests {
         let merged = merge_ocr_lines(&lines);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "международ-ный билль");
+    }
+
+    #[test]
+    fn merge_ocr_lines_joins_justified_single_column_fragments() {
+        // Full-width lines establish a single-column page; a justified bullet
+        // split by the detector at large word spaces is rejoined left-to-right.
+        let lines = vec![
+            ocr_input(
+                "Long single-column body line one across the page",
+                [100.0, 80.0, 565.0, 94.0],
+            ),
+            ocr_input(
+                "Long single-column body line two across the page",
+                [100.0, 100.0, 565.0, 114.0],
+            ),
+            ocr_input(
+                "Long single-column body line three across the page",
+                [100.0, 120.0, 565.0, 134.0],
+            ),
+            ocr_input("совершение", [490.0, 140.0, 564.1, 154.6]),
+            ocr_input("ответственности", [334.6, 140.0, 433.4, 152.7]),
+            ocr_input("обеспечение", [121.5, 140.0, 199.1, 154.6]),
+            ocr_input("за", [451.1, 140.0, 472.8, 152.7]),
+            ocr_input("неотвратимости", [218.6, 140.0, 312.9, 152.7]),
+        ];
+        let merged = merge_ocr_lines(&lines);
+        assert_eq!(merged.len(), 4, "{merged:?}");
+        let justified = merged
+            .iter()
+            .find(|line| line.text.contains("обеспечение"))
+            .expect("merged justified row");
+        assert_eq!(
+            justified.text,
+            "обеспечение неотвратимости ответственности за совершение"
+        );
+    }
+
+    #[test]
+    fn merge_ocr_lines_keeps_two_column_fragments_separate() {
+        let mut lines = Vec::new();
+        for row in 0..4 {
+            let y = 100.0 + row as f64 * 18.0;
+            lines.push(ocr_input("Left column line", [50.0, y, 200.0, y + 15.0]));
+            lines.push(ocr_input("Right column line", [220.0, y, 370.0, y + 15.0]));
+        }
+        let merged = merge_ocr_lines(&lines);
+        assert_eq!(merged.len(), 8, "{merged:?}");
+    }
+
+    #[test]
+    fn drop_tiny_noise_lines_removes_stray_single_glyph_but_keeps_normal_text() {
+        let mut lines = vec![
+            ocr_input("Обычная строка текста", [100.0, 100.0, 400.0, 116.0]),
+            ocr_input("Ещё одна обычная строка", [100.0, 130.0, 400.0, 146.0]),
+            ocr_input("Третья обычная строка", [100.0, 160.0, 400.0, 176.0]),
+            ocr_input("Четвёртая строка", [100.0, 190.0, 400.0, 206.0]),
+            ocr_input("Пятая строка", [100.0, 220.0, 400.0, 236.0]),
+            ocr_input("Г", [189.0, 212.5, 196.4, 218.9]),
+            ocr_input("cYl", [209.2, 195.7, 217.7, 202.4]),
+        ];
+        drop_tiny_noise_lines(&mut lines);
+        assert_eq!(lines.len(), 5);
+        assert!(lines
+            .iter()
+            .all(|line| line.text != "Г" && line.text != "cYl"));
+        // A normal-height single-character footnote digit is not dropped.
+        let mut with_digit = vec![
+            ocr_input("Обычная строка", [100.0, 100.0, 400.0, 116.0]),
+            ocr_input("Вторая строка", [100.0, 130.0, 400.0, 146.0]),
+            ocr_input("Третья строка", [100.0, 160.0, 400.0, 176.0]),
+            ocr_input("Четвёртая строка", [100.0, 190.0, 400.0, 206.0]),
+            ocr_input("5", [300.0, 220.0, 320.0, 236.0]),
+        ];
+        drop_tiny_noise_lines(&mut with_digit);
+        assert_eq!(with_digit.len(), 5);
     }
 }

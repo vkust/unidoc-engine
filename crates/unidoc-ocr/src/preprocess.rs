@@ -65,6 +65,15 @@ const LINE_DARK_THRESHOLD: u8 = 160;
 const NOISE_MEDIAN_THRESHOLD: f64 = 5.0;
 /// Subsampling stride of the cheap clean-page pre-check (~1/16 of pixels).
 const FAST_CHECK_STRIDE: u32 = 4;
+/// Blue ink (stamps, signatures) is much bluer than the paper and black/gray
+/// print; those pixels are removed before OCR detection so stamps and
+/// handwritten signatures do not become text lines merged with real text.
+const BLUE_INK_OVER_RED: i16 = 18;
+const BLUE_INK_OVER_GREEN: i16 = 8;
+/// Minimum number of blue-ink pixels seen on the sparse page sample.
+const BLUE_SAMPLE_MIN: usize = 8;
+/// Stride used to detect blue ink before paying for a full-resolution pass.
+const BLUE_SAMPLE_STRIDE: u32 = 4;
 /// Pages whose median luma is below this value are dark-background
 /// (light ink on dark paper/slide) and bypass light-paper preprocessing.
 const DARK_PAGE_MEDIAN: f64 = 150.0;
@@ -278,6 +287,76 @@ pub(crate) struct PreparedScan<'a> {
 
 /// Preprocess for the OCR engine without cloning clean images.
 pub(crate) fn preprocess_for_ocr(image: &RgbImage) -> PreparedScan<'_> {
+    let (w, h) = image.dimensions();
+    if w >= 32 && h >= 32 && sampled_blue_ink_count(image) >= BLUE_SAMPLE_MIN {
+        let cleaned = suppress_blue_ink(image);
+        let prepared = preprocess_without_blue_ink(&cleaned);
+        let image = Cow::Owned(prepared.image.into_owned());
+        return PreparedScan {
+            image,
+            to_original: prepared.to_original,
+        };
+    }
+    preprocess_without_blue_ink(image)
+}
+
+/// Whether a pixel is blue-dominant ink rather than neutral paper/black
+/// print (or red/green ink, which stays blue-poor). Thresholds tolerate JPEG
+/// chroma noise around black text while catching pale stamps and ballpoint
+/// signatures.
+fn is_blue_ink(pixel: [u8; 3]) -> bool {
+    let r = i16::from(pixel[0]);
+    let g = i16::from(pixel[1]);
+    let b = i16::from(pixel[2]);
+    let over_red = b - r;
+    let over_green = b - g;
+    // Pale stamp ghosts are close to paper white but slightly cyan/blue;
+    // removing any such tint keeps the detector from seeing faint stamp text.
+    if r.min(g).min(b) >= 140 {
+        return over_red >= 4 && over_green >= 1;
+    }
+    // Dark blue ballpoint signatures have very little red/green but a
+    // noticeably higher blue channel; neutral black print has all channels
+    // close together. Very dark pixels below b=35 are left alone to protect
+    // black-text edges / black print under the stamp.
+    b >= 35 && over_red >= BLUE_INK_OVER_RED && over_green >= BLUE_INK_OVER_GREEN
+}
+
+fn sampled_blue_ink_count(image: &RgbImage) -> usize {
+    let (w, h) = image.dimensions();
+    let mut count = 0usize;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            if is_blue_ink(image.get_pixel(x, y).0) {
+                count += 1;
+                if count >= BLUE_SAMPLE_MIN {
+                    return count;
+                }
+            }
+            x += BLUE_SAMPLE_STRIDE;
+        }
+        y += BLUE_SAMPLE_STRIDE;
+    }
+    count
+}
+
+/// Replace blue-dominant ink and pale blue stamp ghosts with paper white,
+/// leaving neutral black print (and red/green ink) intact.
+fn suppress_blue_ink(image: &RgbImage) -> RgbImage {
+    let (w, h) = image.dimensions();
+    RgbImage::from_fn(w, h, |x, y| {
+        let pixel = image.get_pixel(x, y);
+        if is_blue_ink(pixel.0) {
+            image::Rgb([255, 255, 255])
+        } else {
+            *pixel
+        }
+    })
+}
+
+fn preprocess_without_blue_ink(image: &RgbImage) -> PreparedScan<'_> {
     let (w, h) = image.dimensions();
     let identity = ImageTransform::identity(w, h);
     if w < 32 || h < 32 {
@@ -969,6 +1048,34 @@ mod tests {
             );
             assert!(!prepared.to_original.is_identity(), "{name}");
         }
+    }
+
+    #[test]
+    fn blue_ink_is_suppressed_before_ocr_while_black_print_stays_dark() {
+        let mut image = RgbImage::from_pixel(64, 64, Rgb([246, 246, 242]));
+        for x in 8..56 {
+            image.put_pixel(x, 12, Rgb([18, 18, 18]));
+            image.put_pixel(x, 36, Rgb([40, 60, 170]));
+        }
+        let cleaned = suppress_blue_ink(&image);
+        assert_eq!(cleaned.get_pixel(20, 12), &Rgb([18, 18, 18]));
+        assert_eq!(cleaned.get_pixel(20, 36), &Rgb([255, 255, 255]));
+        // Very dark neutral/black pixels survive even with slight blue JPEG
+        // fringe (b < 35), while pale stamp ghosts are removed.
+        let mut ghost = image.clone();
+        ghost.put_pixel(24, 36, Rgb([0, 0, 18]));
+        ghost.put_pixel(28, 36, Rgb([238, 241, 250]));
+        let cleaned = suppress_blue_ink(&ghost);
+        assert_eq!(cleaned.get_pixel(24, 36), &Rgb([0, 0, 18]));
+        assert_eq!(cleaned.get_pixel(28, 36), &Rgb([255, 255, 255]));
+
+        // Blue ink forces an owned OCR image; neutral black print stays dark
+        // and the blue signature/stamp becomes paper white.
+        let prepared = preprocess_for_ocr(&image);
+        assert!(matches!(prepared.image, Cow::Owned(_)));
+        assert!(prepared.to_original.is_identity());
+        assert!(prepared.image.get_pixel(20, 12)[0] < 80);
+        assert!(prepared.image.get_pixel(20, 36)[0] > 220);
     }
 
     #[test]

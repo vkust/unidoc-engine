@@ -129,12 +129,12 @@ fn ocr_body_snap_keeps_12pt_heading_on_10pt_page() {
         page_height: 540.0,
         map: RectMap {
             sx: 0.9,
-            sy: 0.9,
+            sy: 1.0 / 0.65,
             ox: 0.0,
             oy: 0.0,
         },
     };
-    // 12 px and 10 px boxes at sy=0.9 estimate exactly 12 pt and 10 pt.
+    // 12 px and 10 px boxes at sy=1/0.65 estimate 12 pt and 10 pt.
     let lines = vec![
         ocr_line("Annual Results", [40.0, 40.0, 400.0, 52.0]),
         ocr_line(
@@ -143,9 +143,9 @@ fn ocr_body_snap_keeps_12pt_heading_on_10pt_page() {
         ),
         ocr_line(
             "Second body line continues here.",
-            [40.0, 100.0, 500.0, 110.0],
+            [40.0, 92.0, 500.0, 102.0],
         ),
-        ocr_line("Third body line ends it.", [40.0, 120.0, 500.0, 130.0]),
+        ocr_line("Third body line ends it.", [40.0, 104.0, 500.0, 114.0]),
     ];
     let text_lines = ocr_text_lines(&lines, &ctx);
     assert_eq!(text_lines[0].font_size, 12.0);
@@ -173,7 +173,7 @@ fn ocr_body_snap_keeps_bold_heading_size() {
         page_height: 540.0,
         map: RectMap {
             sx: 0.9,
-            sy: 0.9,
+            sy: 1.0 / 0.65,
             ox: 0.0,
             oy: 0.0,
         },
@@ -186,9 +186,9 @@ fn ocr_body_snap_keeps_bold_heading_size() {
         ),
         ocr_line(
             "Body line two continues the text.",
-            [40.0, 100.0, 500.0, 110.0],
+            [40.0, 92.0, 500.0, 102.0],
         ),
-        ocr_line("Body line three ends it.", [40.0, 120.0, 500.0, 130.0]),
+        ocr_line("Body line three ends it.", [40.0, 104.0, 500.0, 114.0]),
     ];
     let text_lines = ocr_text_lines(&lines, &ctx);
     assert!(text_lines[0].bold);

@@ -1,7 +1,7 @@
 //! PP-OCR CRNN text recognition with CTC greedy decoding.
 //!
 //! Each crop is resized to height 48 preserving the aspect ratio (width
-//! capped at 960 px), normalized with `(x / 255 - 0.5) / 0.5` into an NCHW
+//! capped at `REC_MAX_WIDTH`), normalized with `(x / 255 - 0.5) / 0.5` into an NCHW
 //! f32 tensor. The model returns per-timestep class probabilities; greedy
 //! CTC decoding collapses repeats and drops the blank class 0.
 
@@ -18,7 +18,9 @@ use crate::OcrError;
 /// Recognizer input height for the primary PP-OCR mobile models.
 pub(crate) const REC_HEIGHT: u32 = 48;
 /// Maximum recognizer input width at [`REC_HEIGHT`] (scaled with height).
-pub(crate) const REC_MAX_WIDTH: u32 = 960;
+/// Wide 300 dpi page lines reach ~1850 px; the old 960 px cap squeezed them
+/// horizontally by ~25% and caused hallucinations like `cYl`/`0 OT`.
+pub(crate) const REC_MAX_WIDTH: u32 = 1600;
 /// Allowed recognizer input height range (manifest `height` values).
 pub(crate) const REC_MIN_HEIGHT: u32 = 16;
 pub(crate) const REC_MAX_INPUT_HEIGHT: u32 = 256;

@@ -11,7 +11,7 @@ use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
-use unidoc_model::BBox;
+use unidoc_model::{normalize_ocr_line_text, BBox};
 
 use crate::classify::Classifier;
 use crate::detect::{should_retry_tiled, DetBox, Detector};
@@ -439,9 +439,10 @@ impl OcrEngine {
                 let fallback = self.recognize_fallback(&normalized)?;
                 best = select_with_fallback(best, fallback, FALLBACK_CONFIDENCE);
             }
-            let Some((text, confidence)) = best else {
+            let Some((raw_text, confidence)) = best else {
                 continue;
             };
+            let text = normalize_ocr_line_text(&raw_text);
 
             // Step 5: map the box back to input pixels through the inverse
             // page rotation.
@@ -976,6 +977,45 @@ mod tests {
         let flip = Some(("предупреждение".to_string(), 0.45));
         let picked = choose_line_candidate(low_upright, flip, true).unwrap();
         assert_eq!(picked.0, "коррупции»;");
+    }
+
+    #[test]
+    fn normalize_ocr_line_fixes_cyrillic_homoglyphs_and_common_confusions() {
+        assert_eq!(
+            normalize_ocr_line_text("Дiректор, заместитель директора; 1.1. План в МАOУ СОШ № 1"),
+            "Директор, заместитель директора; 1.1. План в МАОУ СОШ № 1"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("реализация в МАOУ СOШ № 1;"),
+            "реализация в МАОУ СОШ № 1;"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("Федерального закона от 25.12.2008 № 273-Ф3 «О коррупции»;"),
+            "Федерального закона от 25.12.2008 № 273-ФЗ «О коррупции»;"
+        );
+        assert_eq!(
+            normalize_ocr_line_text(
+                "постановления Правительства РФ 0 OT 26.02.2010 No 96 «06 экспертизе"
+            ),
+            "постановления Правительства РФ от 26.02.2010 № 96 «Об экспертизе"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("i • Конституции Российской Федерации;"),
+            "• Конституции Российской Федерации;"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("Директор МАОУ СОШ № 1, п. 2020г"),
+            "Директор МАОУ СОШ № 1, п. 2020г"
+        );
+        // Genuine Latin / mixed technical lines must stay untouched.
+        assert_eq!(
+            normalize_ocr_line_text("PDF-файл report.pdf 2026"),
+            "PDF-файл report.pdf 2026"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("Hello world 2026"),
+            "Hello world 2026"
+        );
     }
 
     #[test]
