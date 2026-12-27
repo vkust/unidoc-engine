@@ -46,6 +46,11 @@ PPTX / Markdown.
 таблицы 4 колонки и правильные шапки, `Mir_Arktici_V-2.pdf` — 370 стр., выборка
 Word-COM без missing/extra слов.
 
+Опубликованный CI-ассет `v0.2.3` (2026-12-27): `unidoc-engine-0.2.3-windows-x64.zip`
+— **43 479 793 Б**, SHA-256
+`002635ec073becf294a531a9f760e78a3f2fb003bc421e5801105220853e0230`
+(workflow `release.yml` run `52128353068`); SHA закреплён в PdfToAll (auto-install).
+
 ## Обновление 0.2.2 (форматирование и таблицы)
 
 Доработка по сверке flow/layout-DOCX с оригиналами на реальных файлах
