@@ -16,7 +16,9 @@ use unidoc_pdf::{PdfDoc, PdfError};
 use unidoc_types::{ExtractedImage, GraphicKind, GraphicPrimitive, PdfChar};
 
 use crate::background::render_background;
-use crate::ocr_support::{has_text_content, ocr_page_content, rgb_image_asset};
+use crate::ocr_support::{
+    has_text_content, ocr_decoration_background, ocr_page_content, rgb_image_asset,
+};
 use crate::{EngineError, ParseOptions, OCR_MIN_CHARS};
 
 /// Maximum long side of the page bitmap rendered for OCR or page-image
@@ -59,6 +61,8 @@ struct OcrPage {
     lines: Vec<TextLine>,
     tables: Vec<Block>,
     image_blocks: Vec<Block>,
+    /// Non-text scan decorations (stamps, handwritten signatures, rules).
+    background: Option<ImageAsset>,
 }
 
 /// A low-text page is treated as a scan when a raster image covers at least
@@ -397,20 +401,24 @@ fn finish_ocr_page(
 ) -> Result<Page, EngineError> {
     let width = ocr.width;
     let height = ocr.height;
+    let background = ocr.background;
     let mut blocks = classify_lines(&lines, width, height);
     blocks.extend(ocr.tables);
     blocks.extend(ocr.image_blocks);
     let mut blocks = reading_order(blocks, width);
-    if blocks.is_empty() {
+    let background = if blocks.is_empty() {
         blocks.push(fallback_image()?);
-    }
+        None
+    } else {
+        background
+    };
     Ok(Page {
         number: index + 1,
         width,
         height,
         blocks,
         furniture,
-        background: None,
+        background,
     })
 }
 
@@ -433,6 +441,7 @@ fn parse_ocr_page(
             lines: Vec::new(),
             tables: Vec::new(),
             image_blocks: vec![block],
+            background: None,
         });
     }
 
@@ -447,6 +456,11 @@ fn parse_ocr_page(
         .expect("OCR engine is loaded before inference");
 
     let recognized = engine.lines(&rendered).map_err(EngineError::from_ocr)?;
+    let text_boxes: Vec<BBox> = recognized
+        .iter()
+        .map(|line| line.bbox)
+        .filter(|bbox| bbox.iter().all(|value| value.is_finite()))
+        .collect();
     let image_width = f64::from(rendered.width());
     let image_height = f64::from(rendered.height());
     let map = RectMap {
@@ -471,8 +485,14 @@ fn parse_ocr_page(
             lines: Vec::new(),
             tables,
             image_blocks: vec![page_image_block(&rendered, width, height)?],
+            background: None,
         });
     }
+    let table_boxes: Vec<BBox> = tables
+        .iter()
+        .map(|block| map.to_pixel_bbox(block.bbox))
+        .collect();
+    let background = ocr_decoration_background(&rendered, &text_boxes, &table_boxes);
 
     Ok(OcrPage {
         width,
@@ -480,6 +500,7 @@ fn parse_ocr_page(
         lines,
         tables,
         image_blocks: Vec::new(),
+        background,
     })
 }
 
@@ -2321,6 +2342,7 @@ mod tests {
             lines: Vec::new(),
             tables: Vec::new(),
             image_blocks: Vec::new(),
+            background: None,
         };
         let mut fallback = Block::new(BlockKind::Image, [0.0, 0.0, 595.0, 842.0]);
         fallback.image = Some(ImageAsset {
@@ -2358,6 +2380,7 @@ mod tests {
             lines: Vec::new(),
             tables: Vec::new(),
             image_blocks: Vec::new(),
+            background: None,
         };
         let page = finish_ocr_page(
             0,
@@ -2392,6 +2415,7 @@ mod tests {
             lines: Vec::new(),
             tables: Vec::new(),
             image_blocks: vec![existing],
+            background: None,
         };
         let page = finish_ocr_page(
             0,
