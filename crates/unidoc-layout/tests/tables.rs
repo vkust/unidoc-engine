@@ -31,6 +31,7 @@ fn ch(text: &str, x: f64, top: f64, size: f64) -> PdfChar {
         underline: false,
         color: "#000000".into(),
         rotated: false,
+        rotation: 0.0,
     }
 }
 
@@ -1247,4 +1248,145 @@ fn vertical_cell_glyphs_report_bottom_to_top_rotation() {
     assert_eq!(cell.text, "Total");
     assert_eq!(cell.runs[0].text, "Total");
     assert_eq!(t.rows[0], vec!["Total", "4"]);
+}
+
+fn hline(x0: f64, y: f64, x1: f64) -> GraphicPrimitive {
+    prim(GraphicKind::Line, [x0, y, x1, y], "#000000", "", 0.5)
+}
+
+fn vline(x: f64, y0: f64, y1: f64) -> GraphicPrimitive {
+    prim(GraphicKind::Line, [x, y0, x, y1], "#000000", "", 0.5)
+}
+
+fn rotated_char(text: &str, x0: f64, top: f64) -> PdfChar {
+    PdfChar {
+        text: text.into(),
+        bbox: [x0, top, x0 + 8.0, top + 4.0],
+        baseline: 0.0,
+        font_name: "Helvetica".into(),
+        font_size: 8.0,
+        bold: false,
+        italic: false,
+        underline: false,
+        color: "#000000".into(),
+        rotated: true,
+        rotation: 90.0,
+    }
+}
+
+#[test]
+fn table_fragments_rejoin_across_full_width_section_rows() {
+    let g = vec![
+        hline(0.0, 10.0, 200.0),
+        hline(0.0, 30.0, 200.0),
+        vline(0.0, 10.0, 30.0),
+        vline(100.0, 10.0, 30.0),
+        vline(200.0, 10.0, 30.0),
+        hline(0.0, 50.0, 200.0),
+        hline(0.0, 70.0, 200.0),
+        hline(0.0, 90.0, 200.0),
+        vline(0.0, 50.0, 90.0),
+        vline(100.0, 50.0, 90.0),
+        vline(200.0, 50.0, 90.0),
+    ];
+    let chars = vec![
+        ch("A", 10.0, 15.0, 8.0),
+        ch("B", 110.0, 15.0, 8.0),
+        ch("S", 80.0, 36.0, 8.0),
+        ch("C", 10.0, 55.0, 8.0),
+        ch("D", 110.0, 55.0, 8.0),
+        ch("E", 10.0, 75.0, 8.0),
+        ch("F", 110.0, 75.0, 8.0),
+    ];
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1, "{tables:?}");
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.row_edges, vec![10.0, 30.0, 50.0, 70.0, 90.0]);
+    assert_eq!(t.rows.len(), 4);
+    assert_eq!(t.rows[0], vec!["A", "B"]);
+    assert_eq!(t.rows[1][0], "S");
+    assert_eq!(t.rows[2], vec!["C", "D"]);
+    assert_eq!(t.rows[3], vec!["E", "F"]);
+    let section = t.cells[1][0].as_ref().unwrap();
+    assert_eq!(section.colspan, 2);
+    assert!(t.cells[1][1].is_none());
+}
+
+#[test]
+fn cell_fill_accumulates_multiple_background_strips() {
+    let g = vec![
+        hline(0.0, 0.0, 200.0),
+        hline(0.0, 40.0, 200.0),
+        vline(0.0, 0.0, 40.0),
+        vline(100.0, 0.0, 40.0),
+        vline(200.0, 0.0, 40.0),
+        prim(
+            GraphicKind::Rect,
+            [0.0, 0.0, 100.0, 10.0],
+            "",
+            "#8DB3E2",
+            0.0,
+        ),
+        prim(
+            GraphicKind::Rect,
+            [0.0, 10.0, 100.0, 30.0],
+            "",
+            "#8DB3E2",
+            0.0,
+        ),
+        prim(
+            GraphicKind::Rect,
+            [0.0, 30.0, 100.0, 40.0],
+            "",
+            "#8DB3E2",
+            0.0,
+        ),
+    ];
+    let chars = vec![ch("A", 10.0, 15.0, 8.0), ch("B", 110.0, 15.0, 8.0)];
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    assert_eq!(t.cells[0][0].as_ref().unwrap().fill, "#8DB3E2");
+    assert_eq!(t.cells[0][1].as_ref().unwrap().fill, "");
+}
+
+#[test]
+fn sparse_chart_like_grid_is_not_a_table() {
+    let mut g = Vec::new();
+    for edge in 0..=5 {
+        let position = f64::from(edge) * 40.0;
+        g.push(hline(0.0, position, 200.0));
+        g.push(vline(position, 0.0, 200.0));
+    }
+    let chars = vec![ch("1", 10.0, 5.0, 8.0), ch("2", 170.0, 175.0, 8.0)];
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert!(
+        tables.is_empty(),
+        "sparse chart grid was accepted: {tables:?}"
+    );
+}
+
+#[test]
+fn vertical_header_text_is_ordered_by_geometry_not_content_stream() {
+    let g = vec![
+        hline(0.0, 0.0, 300.0),
+        hline(0.0, 100.0, 300.0),
+        vline(0.0, 0.0, 100.0),
+        vline(30.0, 0.0, 100.0),
+        vline(300.0, 0.0, 100.0),
+    ];
+    let chars = vec![
+        rotated_char("B", 10.0, 72.0),
+        rotated_char("D", 10.0, 40.0),
+        rotated_char("A", 10.0, 88.0),
+        rotated_char("C", 10.0, 56.0),
+        ch("X", 100.0, 40.0, 8.0),
+    ];
+    let tables = extract_vector_tables(&g, &chars, 595.0, 842.0);
+    assert_eq!(tables.len(), 1);
+    let t = tables[0].table.as_ref().unwrap();
+    let header = t.cells[0][0].as_ref().unwrap();
+    assert_eq!(header.rotation, 90.0);
+    assert_eq!(header.text, "ABCD");
+    assert_eq!(t.cells[0][1].as_ref().unwrap().text, "X");
 }

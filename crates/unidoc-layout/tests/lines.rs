@@ -16,6 +16,7 @@ fn ch(text: &str, x: f64, top: f64, size: f64, font: &str) -> PdfChar {
         underline: false,
         color: "#000000".into(),
         rotated: false,
+        rotation: 0.0,
     }
 }
 

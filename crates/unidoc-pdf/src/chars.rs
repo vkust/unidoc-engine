@@ -7,12 +7,13 @@
 use pdfium_render::prelude::{PdfFontWeight, PdfPage, PdfPageTextChar};
 use unidoc_types::PdfChar;
 
+use crate::space::PageSpace;
 use crate::PdfError;
 
 /// Extract all characters of `page` in PDFium content-stream order.
 pub(crate) fn extract_chars(
     page: &PdfPage<'_>,
-    page_height: f64,
+    space: PageSpace,
 ) -> Result<Vec<PdfChar>, PdfError> {
     let text_page = page
         .text()
@@ -36,16 +37,22 @@ pub(crate) fn extract_chars(
             continue;
         };
 
-        let left = rect.left().value as f64;
-        let right = rect.right().value as f64;
-        let top = page_height - rect.top().value as f64;
-        let bottom = page_height - rect.bottom().value as f64;
+        let raw_bbox = space.raw_rect_to_bbox(
+            f64::from(rect.left().value),
+            f64::from(rect.bottom().value),
+            f64::from(rect.right().value),
+            f64::from(rect.top().value),
+        );
+        let bbox = space.to_canonical_bbox(raw_bbox);
 
         let origin = ch
             .origin()
             .ok()
-            .map(|(_, y)| page_height - y.value as f64)
-            .filter(|baseline| baseline.is_finite())
+            .and_then(|(x, y)| {
+                let (raw_x, raw_top) = space.raw_point(f64::from(x.value), f64::from(y.value));
+                let (_, top) = space.to_canonical_point(raw_x, raw_top);
+                top.is_finite().then_some(top)
+            })
             .unwrap_or(0.0);
         let font_name = ch.font_name();
         let matrix = ch.matrix().ok();
@@ -59,11 +66,18 @@ pub(crate) fn extract_chars(
         let font_size = ch.unscaled_font_size().value as f64 * scale;
         let bold = is_bold(&ch, &font_name);
         let italic = is_italic(&ch, &font_name);
-        let rotated = matrix.as_ref().is_some_and(is_rotated_matrix);
+        let (rotated, rotation) = matrix
+            .as_ref()
+            .map(|matrix| {
+                let (a, b) =
+                    space.vector_to_canonical(f64::from(matrix.a()), f64::from(matrix.b()));
+                (is_rotated_components(a, b), snap_rotation(b.atan2(a)))
+            })
+            .unwrap_or((false, 0.0));
 
         result.push(PdfChar {
             text: unicode.to_string(),
-            bbox: [left, top, right, bottom],
+            bbox,
             baseline: origin,
             font_name,
             font_size,
@@ -72,6 +86,7 @@ pub(crate) fn extract_chars(
             underline: false,
             color: fill_color(&ch),
             rotated,
+            rotation,
         });
     }
 
@@ -81,9 +96,24 @@ pub(crate) fn extract_chars(
 /// True when the text baseline is rotated away from horizontal (vertical
 /// headers/stamps). A non-zero shear `c` with horizontal `(a, b)` is synthetic
 /// italic slant (for example SymbolMT Greek glyphs), not a rotated glyph.
+#[cfg(test)]
 fn is_rotated_matrix(matrix: &pdfium_render::prelude::PdfMatrix) -> bool {
-    let a = f64::from(matrix.a());
-    let b = f64::from(matrix.b());
+    is_rotated_components(f64::from(matrix.a()), f64::from(matrix.b()))
+}
+
+fn snap_rotation(angle_rad: f64) -> f64 {
+    if !angle_rad.is_finite() {
+        return 0.0;
+    }
+    let degrees = angle_rad.to_degrees().rem_euclid(360.0);
+    let mut snapped = (degrees / 90.0).round() * 90.0;
+    if snapped >= 360.0 {
+        snapped = 0.0;
+    }
+    snapped
+}
+
+fn is_rotated_components(a: f64, b: f64) -> bool {
     let scale = a.hypot(b);
     scale > 1e-6 && b.abs() > 0.25 * scale
 }

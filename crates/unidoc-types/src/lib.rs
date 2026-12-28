@@ -36,6 +36,10 @@ pub struct PdfChar {
     /// glyphs are kept for table cell extraction but must not join horizontal
     /// text lines.
     pub rotated: bool,
+    /// Baseline direction snapped to the nearest quarter turn clockwise in
+    /// canonical page space: `0.0`, `90.0`, `180.0` or `270.0`. A 90-degree
+    /// value is bottom-to-top vertical text, 270 is top-to-bottom.
+    pub rotation: f64,
 }
 
 impl From<PdfChar> for TextRun {
@@ -120,6 +124,7 @@ mod tests {
             underline: false,
             color: "#112233".to_string(),
             rotated: false,
+            rotation: 0.0,
         }
     }
 

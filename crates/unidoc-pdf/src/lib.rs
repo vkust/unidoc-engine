@@ -11,15 +11,17 @@
 mod chars;
 mod graphics;
 mod images;
+mod space;
 
 use std::path::Path;
 use std::sync::OnceLock;
 
-use image::RgbImage;
+use image::{DynamicImage, RgbImage};
 use pdfium_render::prelude::{
     PdfBitmap, PdfBitmapFormat, PdfDocument, PdfDocumentMetadataTagType, PdfPage, PdfPageIndex,
     PdfRenderConfig, Pdfium, PdfiumError, PdfiumInternalError,
 };
+use space::{rotate_bbox, PageSpace};
 use unidoc_model::BBox;
 
 pub use unidoc_types::{ExtractedImage, GraphicKind, GraphicPrimitive, PdfChar};
@@ -163,7 +165,8 @@ impl PdfDoc {
     /// Page width and height in PDF points (0-based page index).
     pub fn page_size(&self, page: usize) -> Result<(f64, f64), PdfError> {
         let page = self.page(page)?;
-        Ok((page.width().value as f64, page.height().value as f64))
+        let space = PageSpace::for_page(&page)?;
+        Ok((space.width, space.height))
     }
 
     /// Extract characters of a page in PDFium content-stream order
@@ -174,8 +177,8 @@ impl PdfDoc {
     /// degenerate zero-size `bbox`.
     pub fn chars(&self, page: usize) -> Result<Vec<PdfChar>, PdfError> {
         let page = self.page(page)?;
-        let height = page.height().value as f64;
-        chars::extract_chars(&page, height)
+        let space = PageSpace::for_page(&page)?;
+        chars::extract_chars(&page, space)
     }
 
     /// Extract vector path primitives (lines, rectangles and curves) of a
@@ -185,7 +188,8 @@ impl PdfDoc {
     /// top-left origin. Text and image objects are ignored.
     pub fn graphics(&self, page: usize) -> Result<Vec<GraphicPrimitive>, PdfError> {
         let page_ref = self.page(page)?;
-        graphics::extract_graphics(&page_ref)
+        let space = PageSpace::for_page(&page_ref)?;
+        graphics::extract_graphics(&page_ref, space)
     }
 
     /// Extract embedded raster images of a page (0-based page index).
@@ -195,14 +199,16 @@ impl PdfDoc {
     /// from their embedded bitmap are rendered from the page at 150 dpi.
     pub fn images(&self, page: usize) -> Result<Vec<ExtractedImage>, PdfError> {
         let page_ref = self.page(page)?;
-        images::extract_images(self, page, &page_ref)
+        let space = PageSpace::for_page(&page_ref)?;
+        images::extract_images(self, page, &page_ref, space)
     }
 
     /// Bounding boxes of raster image objects of a page (top-left origin PDF
     /// points), without decoding their pixels. Used for cheap page routing.
     pub fn image_boxes(&self, page: usize) -> Result<Vec<BBox>, PdfError> {
         let page_ref = self.page(page)?;
-        Ok(images::image_boxes(&page_ref))
+        let space = PageSpace::for_page(&page_ref)?;
+        Ok(images::image_boxes(&page_ref, space))
     }
 
     /// Render a page into an RGB image at `dpi` dots per inch.
@@ -210,39 +216,13 @@ impl PdfDoc {
     /// The bitmap is cleared to white before drawing so transparent areas and
     /// glyph antialiasing compose onto a paper background.
     pub fn render(&self, page: usize, dpi: f32) -> Result<RgbImage, PdfError> {
-        if !dpi.is_finite() || dpi <= 0.0 {
-            return Err(PdfError::Render(format!("invalid dpi {dpi}")));
-        }
-
         let page_ref = self.page(page)?;
-        let width_pt = page_ref.width().value as f64;
-        let height_pt = page_ref.height().value as f64;
-        let width = (width_pt * f64::from(dpi) / 72.0).round();
-        let height = (height_pt * f64::from(dpi) / 72.0).round();
-
-        if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
-            return Err(PdfError::Render(format!(
-                "page {page} has invalid pixel size {width}x{height} at {dpi} dpi"
-            )));
+        let space = PageSpace::for_page(&page_ref)?;
+        let image = render_native(&page_ref, page, dpi)?;
+        if space.canonical_rotation() == 0 && space.page_rotation() != 0 {
+            return Ok(rotate_rgb(&image, (360 - space.page_rotation()) % 360));
         }
-
-        // Guard against absurd DPI values exhausting memory before PDFium
-        // tries to allocate the bitmap.
-        if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE || width * height > MAX_RENDER_PIXELS
-        {
-            return Err(PdfError::Render(format!(
-                "page {page} is too large to render: {}x{} pixels at {dpi} dpi",
-                width as i64, height as i64
-            )));
-        }
-
-        let (width, height) = (width as i32, height as i32);
-        let config = PdfRenderConfig::new().set_target_size(width, height);
-        let bitmap = page_ref
-            .render_with_config(&config)
-            .map_err(|err| PdfError::Render(format!("page {page}: {err}")))?;
-
-        rgb_from_bitmap(&bitmap, page)
+        Ok(image)
     }
 
     /// Render a rectangular region of a page (top-left-origin PDF points) into
@@ -263,48 +243,18 @@ impl PdfDoc {
         }
 
         let page_ref = self.page(page)?;
-        let scale = f64::from(dpi) / 72.0;
-        let width = ((x1 - x0) * scale).round();
-        let height = ((y1 - y0) * scale).round();
-
-        if !width.is_finite()
-            || !height.is_finite()
-            || width < 1.0
-            || height < 1.0
-            || width > MAX_RENDER_SIDE
-            || height > MAX_RENDER_SIDE
-            || width * height > MAX_RENDER_PIXELS
-        {
-            return Err(PdfError::Render(format!(
-                "region {bbox:?} of page {page} has invalid pixel size {width}x{height} at {dpi} dpi"
-            )));
-        }
-
-        let width_px = width as i32;
-        let height_px = height as i32;
-
-        // Pre-fill the backing buffer with opaque white so transparency
-        // composites onto paper even when the region extends beyond the page.
-        let mut pixels = vec![0xFF_u8; (width_px as usize) * (height_px as usize) * 4];
-        let config = PdfRenderConfig::new()
-            .clear_before_rendering(false)
-            .scale_page_by_factor(dpi / 72.0)
-            .set_origin(
-                (-(x0 * scale).round()) as i32,
-                (-(y0 * scale).round()) as i32,
+        let space = PageSpace::for_page(&page_ref)?;
+        if space.canonical_rotation() == 0 && space.page_rotation() != 0 {
+            let display_bbox = rotate_bbox(
+                bbox,
+                space.page_rotation(),
+                space.raw_width(),
+                space.raw_height(),
             );
-
-        let mut bitmap =
-            PdfBitmap::from_bytes(width_px, height_px, PdfBitmapFormat::BGRA, &mut pixels)
-                .map_err(|err| {
-                    PdfError::Render(format!("page {page}: cannot allocate region bitmap: {err}"))
-                })?;
-
-        page_ref
-            .render_into_bitmap_with_config(&mut bitmap, &config)
-            .map_err(|err| PdfError::Render(format!("page {page}: {err}")))?;
-
-        rgb_from_bitmap(&bitmap, page)
+            let image = render_region_native(&page_ref, page, display_bbox, dpi)?;
+            return Ok(rotate_rgb(&image, (360 - space.page_rotation()) % 360));
+        }
+        render_region_native(&page_ref, page, bbox, dpi)
     }
 
     fn page(&self, index: usize) -> Result<PdfPage<'static>, PdfError> {
@@ -318,6 +268,101 @@ impl PdfDoc {
             .get(index)
             .map_err(|_| PdfError::Page(index as usize))
     }
+}
+
+fn render_native(page_ref: &PdfPage<'_>, page: usize, dpi: f32) -> Result<RgbImage, PdfError> {
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return Err(PdfError::Render(format!("invalid dpi {dpi}")));
+    }
+
+    let width_pt = page_ref.width().value as f64;
+    let height_pt = page_ref.height().value as f64;
+    let width = (width_pt * f64::from(dpi) / 72.0).round();
+    let height = (height_pt * f64::from(dpi) / 72.0).round();
+
+    if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+        return Err(PdfError::Render(format!(
+            "page {page} has invalid pixel size {width}x{height} at {dpi} dpi"
+        )));
+    }
+
+    // Guard against absurd DPI values exhausting memory before PDFium
+    // tries to allocate the bitmap.
+    if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE || width * height > MAX_RENDER_PIXELS {
+        return Err(PdfError::Render(format!(
+            "page {page} is too large to render: {}x{} pixels at {dpi} dpi",
+            width as i64, height as i64
+        )));
+    }
+
+    let (width, height) = (width as i32, height as i32);
+    let config = PdfRenderConfig::new().set_target_size(width, height);
+    let bitmap = page_ref
+        .render_with_config(&config)
+        .map_err(|err| PdfError::Render(format!("page {page}: {err}")))?;
+
+    rgb_from_bitmap(&bitmap, page)
+}
+
+fn render_region_native(
+    page_ref: &PdfPage<'_>,
+    page: usize,
+    bbox: BBox,
+    dpi: f32,
+) -> Result<RgbImage, PdfError> {
+    let [x0, y0, x1, y1] = bbox;
+    let scale = f64::from(dpi) / 72.0;
+    let width = ((x1 - x0) * scale).round();
+    let height = ((y1 - y0) * scale).round();
+
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 1.0
+        || height < 1.0
+        || width > MAX_RENDER_SIDE
+        || height > MAX_RENDER_SIDE
+        || width * height > MAX_RENDER_PIXELS
+    {
+        return Err(PdfError::Render(format!(
+            "region {bbox:?} of page {page} has invalid pixel size {width}x{height} at {dpi} dpi"
+        )));
+    }
+
+    let width_px = width as i32;
+    let height_px = height as i32;
+
+    // Pre-fill the backing buffer with opaque white so transparency
+    // composites onto paper even when the region extends beyond the page.
+    let mut pixels = vec![0xFF_u8; (width_px as usize) * (height_px as usize) * 4];
+    let config = PdfRenderConfig::new()
+        .clear_before_rendering(false)
+        .scale_page_by_factor(dpi / 72.0)
+        .set_origin(
+            (-(x0 * scale).round()) as i32,
+            (-(y0 * scale).round()) as i32,
+        );
+
+    let mut bitmap = PdfBitmap::from_bytes(width_px, height_px, PdfBitmapFormat::BGRA, &mut pixels)
+        .map_err(|err| {
+            PdfError::Render(format!("page {page}: cannot allocate region bitmap: {err}"))
+        })?;
+
+    page_ref
+        .render_into_bitmap_with_config(&mut bitmap, &config)
+        .map_err(|err| PdfError::Render(format!("page {page}: {err}")))?;
+
+    rgb_from_bitmap(&bitmap, page)
+}
+
+fn rotate_rgb(image: &RgbImage, clockwise: u16) -> RgbImage {
+    let dynamic = DynamicImage::ImageRgb8(image.clone());
+    let rotated = match clockwise % 360 {
+        90 => dynamic.rotate90(),
+        180 => dynamic.rotate180(),
+        270 => dynamic.rotate270(),
+        _ => dynamic,
+    };
+    rotated.to_rgb8()
 }
 
 fn rgb_from_bitmap(bitmap: &PdfBitmap<'_>, page: usize) -> Result<RgbImage, PdfError> {

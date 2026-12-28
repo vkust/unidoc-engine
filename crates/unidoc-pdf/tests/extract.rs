@@ -123,3 +123,113 @@ fn corpus_fixtures_open_and_expose_text_and_page_sizes() {
             .all(|c| c.color.starts_with('#') && c.color.len() == 7));
     }
 }
+
+#[test]
+fn rotated_landscape_page_uses_raw_upright_coordinate_space() {
+    let pdf = PdfDoc::open(&fixture("rotated_landscape.pdf")).unwrap();
+    let (width, height) = pdf.page_size(0).unwrap();
+    assert!(
+        (width - 595.32).abs() < 0.5 && (height - 419.52).abs() < 0.5,
+        "page size {width}x{height}"
+    );
+    let chars = pdf.chars(0).unwrap();
+    let lead = chars
+        .iter()
+        .find(|ch| ch.text == "L")
+        .expect("heading L missing");
+    assert!(
+        lead.bbox[0] > 60.0 && lead.bbox[0] < 80.0,
+        "{:?}",
+        lead.bbox
+    );
+    assert!(
+        lead.bbox[1] > 45.0 && lead.bbox[1] < 70.0,
+        "{:?}",
+        lead.bbox
+    );
+    assert!(!lead.rotated);
+    let text: String = chars.iter().map(|ch| ch.text.as_str()).collect();
+    assert!(text.contains("LANDSCAPE RAW"), "{text:?}");
+    let rendered = pdf.render(0, 72.0).unwrap();
+    assert!(
+        (rendered.width() as i32 - 595).abs() <= 1,
+        "{}",
+        rendered.width()
+    );
+    assert!(
+        (rendered.height() as i32 - 420).abs() <= 1,
+        "{}",
+        rendered.height()
+    );
+}
+
+#[test]
+fn rotated_display_page_uses_display_upright_coordinate_space() {
+    let pdf = PdfDoc::open(&fixture("rotated_display.pdf")).unwrap();
+    let (width, height) = pdf.page_size(0).unwrap();
+    assert!(
+        (width - 419.52).abs() < 0.5 && (height - 595.32).abs() < 0.5,
+        "page size {width}x{height}"
+    );
+    let chars = pdf.chars(0).unwrap();
+    let lead = chars
+        .iter()
+        .find(|ch| ch.text == "U")
+        .expect("heading U missing");
+    assert!(
+        lead.bbox[0] > 40.0 && lead.bbox[0] < 65.0,
+        "{:?}",
+        lead.bbox
+    );
+    assert!(
+        lead.bbox[1] > 35.0 && lead.bbox[1] < 65.0,
+        "{:?}",
+        lead.bbox
+    );
+    assert!(
+        !lead.rotated,
+        "display text must be upright after rotation: {lead:?}"
+    );
+    let text: String = chars.iter().map(|ch| ch.text.as_str()).collect();
+    assert!(text.contains("UPRIGHT DISPLAY"), "{text:?}");
+    let rendered = pdf.render(0, 72.0).unwrap();
+    assert!(
+        (rendered.width() as i32 - 420).abs() <= 1,
+        "{}",
+        rendered.width()
+    );
+    assert!(
+        (rendered.height() as i32 - 595).abs() <= 1,
+        "{}",
+        rendered.height()
+    );
+}
+
+#[test]
+fn transparent_smask_image_is_composited_onto_white() {
+    let pdf = PdfDoc::open(&fixture("transparent_smask.pdf")).unwrap();
+    let images = pdf.images(0).unwrap();
+    assert_eq!(images.len(), 1, "{images:?}");
+    let decoded = image::load_from_memory(&images[0].png)
+        .expect("PNG decode")
+        .to_rgb8();
+    let corner = decoded.get_pixel(0, 0).0;
+    assert!(
+        corner.iter().all(|&value| value > 245),
+        "transparent corner stayed dark: {corner:?}"
+    );
+    let center = decoded
+        .get_pixel(decoded.width() / 2, decoded.height() / 2)
+        .0;
+    assert!(
+        center[0] > 150 && center[1] < 90 && center[2] < 90,
+        "center lost the red square: {center:?}"
+    );
+    let text: String = pdf
+        .chars(0)
+        .unwrap()
+        .iter()
+        .map(|ch| ch.text.as_str())
+        .collect();
+    assert!(text.trim().is_empty());
+}

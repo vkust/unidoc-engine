@@ -242,6 +242,16 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
             .cloned()
             .collect();
         let raw_lines = lines_from_chars_in_page(&filtered_chars, width, height);
+        // A rendered vector-figure region already contains the pixels of any
+        // embedded image inside it; keeping both would duplicate the chart.
+        let kept_images: Vec<ExtractedImage> = kept_images
+            .into_iter()
+            .filter(|image| {
+                !rendered_regions
+                    .iter()
+                    .any(|region| bbox_overlap_ratio(image.bbox, *region) >= 0.8)
+            })
+            .collect();
         let mut image_blocks: Vec<Block> = kept_images.into_iter().map(image_block).collect();
         image_blocks.extend(rendered_blocks);
 
@@ -672,10 +682,176 @@ fn vector_graphic_regions(
         if region[2] - region[0] < 8.0 || region[3] - region[1] < 8.0 {
             continue;
         }
-        regions.push(region);
+        regions.push(expand_chart_label_region(region, chars, width, height));
     }
     regions.sort_by(|a, b| a[1].total_cmp(&b[1]).then_with(|| a[0].total_cmp(&b[0])));
     regions
+}
+
+/// Margin around a vector figure that can hold chart labels (category names,
+/// value labels, axis ticks and legend entries) drawn as regular text rather
+/// than vector paths.
+const CHART_LABEL_MARGIN: f64 = 10.0;
+
+fn is_numeric_label_word(word: &str) -> bool {
+    let trimmed = word.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '(' | ')' | '[' | ']' | ',' | ';' | '%' | '#' | '+' | '-' | '\u{2212}'
+        )
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut digits = 0usize;
+    let mut other = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch.is_alphabetic() {
+            other += 1;
+        }
+    }
+    digits > 0 && other <= 2
+}
+
+fn is_chart_label_line(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() || words.len() > 8 || text.chars().count() > 48 {
+        return false;
+    }
+    if words.len() <= 3 {
+        return true;
+    }
+    let numeric = words
+        .iter()
+        .filter(|word| is_numeric_label_word(word))
+        .count();
+    numeric * 2 >= words.len()
+}
+
+fn bbox_touches(region: BBox, bbox: BBox, margin: f64) -> bool {
+    bbox[0] <= region[2] + margin
+        && bbox[2] >= region[0] - margin
+        && bbox[1] <= region[3] + margin
+        && bbox[3] >= region[1] - margin
+}
+
+/// Grow a vector chart region so nearby short text labels are rendered into
+/// the figure bitmap instead of becoming stray paragraphs in the flow.
+///
+/// Many vector bar charts keep bars/lines as paths but draw category names and
+/// value labels as ordinary text. The shapes-only bounding box then cuts off
+/// the labels (or leaves them as loose text next to the figure). Only compact
+/// label-like lines touching the region are absorbed; prose lines and captions
+/// are multi-word long lines and remain in the text flow.
+fn expand_chart_label_region(region: BBox, chars: &[PdfChar], width: f64, height: f64) -> BBox {
+    let base = region;
+    let lines = lines_from_chars_in_page(chars, width, height);
+    let mut expanded = region;
+    for _ in 0..3 {
+        let mut changed = false;
+        for line in &lines {
+            if !is_chart_label_line(&line.text)
+                || !bbox_touches(expanded, line.bbox, CHART_LABEL_MARGIN)
+            {
+                continue;
+            }
+            let next = [
+                expanded[0].min(line.bbox[0]).max(0.0),
+                expanded[1].min(line.bbox[1]).max(0.0),
+                expanded[2].max(line.bbox[2]).min(width),
+                expanded[3].max(line.bbox[3]).min(height),
+            ];
+            if (next[0] - expanded[0]).abs() > 0.01
+                || (next[1] - expanded[1]).abs() > 0.01
+                || (next[2] - expanded[2]).abs() > 0.01
+                || (next[3] - expanded[3]).abs() > 0.01
+            {
+                expanded = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Value labels and axis ticks occasionally sit so close to neighboring
+    // ticks that line grouping merges several numbers into one long pseudo-
+    // line. Absorb whole numeric tokens near the original shape box instead
+    // of growing iteratively, so body text/captions cannot cascade in.
+    let probe = [
+        (base[0] - 6.0).max(0.0),
+        (base[1] - 16.0).max(0.0),
+        (base[2] + 6.0).min(width),
+        (base[3] + 1.0).min(height),
+    ];
+    for token in numeric_label_tokens(chars) {
+        if token[0] <= probe[2]
+            && token[2] >= probe[0]
+            && token[1] <= probe[3]
+            && token[3] >= probe[1]
+        {
+            expanded[0] = expanded[0].min(token[0]).max(0.0);
+            expanded[1] = expanded[1].min(token[1]).max(0.0);
+            expanded[2] = expanded[2].max(token[2]).min(width);
+            expanded[3] = expanded[3].max(token[3]).min(height);
+        }
+    }
+    // Keep a hairline of white space so Word's picture crop never clips the
+    // outermost antialiased glyph edge.
+    [
+        (expanded[0] - 1.5).max(0.0),
+        (expanded[1] - 1.5).max(0.0),
+        (expanded[2] + 1.5).min(width),
+        (expanded[3] + 1.5).min(height),
+    ]
+}
+
+fn numeric_label_tokens(chars: &[PdfChar]) -> Vec<BBox> {
+    let mut glyphs: Vec<&PdfChar> = chars
+        .iter()
+        .filter(|ch| is_numeric_chart_glyph(ch) && ch.bbox.iter().all(|v| v.is_finite()))
+        .collect();
+    glyphs.sort_by(|a, b| {
+        let ay = (a.bbox[1] + a.bbox[3]) / 2.0;
+        let by = (b.bbox[1] + b.bbox[3]) / 2.0;
+        ay.total_cmp(&by)
+            .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
+    });
+    let mut tokens: Vec<(BBox, f64)> = Vec::new();
+    for ch in glyphs {
+        let size = ch.font_size.max(1.0);
+        let center_y = (ch.bbox[1] + ch.bbox[3]) / 2.0;
+        if let Some((bbox, row_y)) = tokens.last_mut() {
+            let same_row = (center_y - *row_y).abs() <= 0.35 * size;
+            let gap = ch.bbox[0] - bbox[2];
+            if same_row && gap <= 1.1 * size && gap >= -0.5 * size {
+                bbox[0] = bbox[0].min(ch.bbox[0]);
+                bbox[1] = bbox[1].min(ch.bbox[1]);
+                bbox[2] = bbox[2].max(ch.bbox[2]);
+                bbox[3] = bbox[3].max(ch.bbox[3]);
+                continue;
+            }
+        }
+        tokens.push((ch.bbox, center_y));
+    }
+    tokens.into_iter().map(|(bbox, _)| bbox).collect()
+}
+
+fn is_numeric_chart_glyph(ch: &PdfChar) -> bool {
+    if ch.rotated {
+        return false;
+    }
+    let trimmed = ch.text.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    ',' | '.' | '%' | '-' | '\u{2212}' | '+' | '(' | ')' | '/' | ':' | '\u{a0}'
+                )
+        })
 }
 
 /// Maximum dot-to-dot horizontal gap inside one formula cluster (points).
@@ -1389,6 +1565,7 @@ mod tests {
             underline: false,
             color: String::new(),
             rotated: false,
+            rotation: 0.0,
         };
         let chars = vec![ch("A"), ch(" "), ch("\r"), ch("\n"), ch("б"), ch("")];
         assert_eq!(non_ws_chars(&chars), 2);
@@ -1488,6 +1665,7 @@ mod tests {
             underline: false,
             color: "#000000".to_string(),
             rotated: false,
+            rotation: 0.0,
         }
     }
 

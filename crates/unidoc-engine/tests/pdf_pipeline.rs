@@ -616,3 +616,55 @@ fn serialized_document_matches_pdftoall_json_contract() {
     let json = value.to_string();
     assert!(!json.contains("\"ocr_line\":true"), "ocr_line set: {json}");
 }
+
+#[test]
+fn rotated_pages_normalize_into_upright_canonical_boxes() {
+    let landscape = parse_pdf(&fixture("rotated_landscape.pdf"), &ParseOptions::default()).unwrap();
+    let page = &landscape.pages[0];
+    assert!(page.width > page.height, "{}x{}", page.width, page.height);
+    assert!((page.width - 595.32).abs() < 0.5, "{}", page.width);
+    let text = join_text(&landscape);
+    assert!(text.contains("LANDSCAPE RAW"), "{text:?}");
+    for block in &page.blocks {
+        assert!(
+            block.bbox[0] >= -0.5
+                && block.bbox[1] >= -0.5
+                && block.bbox[2] <= page.width + 0.5
+                && block.bbox[3] <= page.height + 0.5,
+            "block outside canonical page: {:?}",
+            block.bbox
+        );
+    }
+
+    let display = parse_pdf(&fixture("rotated_display.pdf"), &ParseOptions::default()).unwrap();
+    let page = &display.pages[0];
+    assert!(page.height > page.width, "{}x{}", page.width, page.height);
+    assert!((page.height - 595.32).abs() < 0.5, "{}", page.height);
+    let text = join_text(&display);
+    assert!(text.contains("UPRIGHT DISPLAY"), "{text:?}");
+    for block in &page.blocks {
+        assert!(
+            block.bbox[0] >= -0.5
+                && block.bbox[1] >= -0.5
+                && block.bbox[2] <= page.width + 0.5
+                && block.bbox[3] <= page.height + 0.5,
+            "block outside canonical page: {:?}",
+            block.bbox
+        );
+    }
+}
+
+#[test]
+fn smask_image_page_keeps_white_transparent_background() {
+    let doc = parse_pdf(&fixture("transparent_smask.pdf"), &ParseOptions::default()).unwrap();
+    let images: Vec<_> = doc.pages[0]
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::Image)
+        .filter_map(|block| block.image.as_ref())
+        .collect();
+    assert_eq!(images.len(), 1, "expected one picture block");
+    let pixels = image::load_from_memory(&images[0].data).unwrap().to_rgb8();
+    let corner = pixels.get_pixel(0, 0).0;
+    assert!(corner.iter().all(|&value| value > 245), "{corner:?}");
+}

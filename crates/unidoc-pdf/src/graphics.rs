@@ -14,6 +14,7 @@ use pdfium_render::prelude::{
 use unidoc_model::BBox;
 use unidoc_types::{GraphicKind, GraphicPrimitive};
 
+use crate::space::PageSpace;
 use crate::PdfError;
 
 const EPSILON: f64 = 0.01;
@@ -88,11 +89,13 @@ impl SubPath {
     }
 }
 
-pub(crate) fn extract_graphics(page: &PdfPage<'_>) -> Result<Vec<GraphicPrimitive>, PdfError> {
-    let page_height = page.height().value as f64;
+pub(crate) fn extract_graphics(
+    page: &PdfPage<'_>,
+    space: PageSpace,
+) -> Result<Vec<GraphicPrimitive>, PdfError> {
     let mut primitives = Vec::new();
     let objects: Vec<PdfPageObject<'_>> = page.objects().iter().collect();
-    collect_object_graphics(&objects, None, page_height, &mut primitives, 0)?;
+    collect_object_graphics(&objects, None, space, &mut primitives, 0)?;
     Ok(primitives)
 }
 
@@ -102,7 +105,7 @@ pub(crate) fn extract_graphics(page: &PdfPage<'_>) -> Result<Vec<GraphicPrimitiv
 fn collect_object_graphics(
     objects: &[PdfPageObject<'_>],
     parent_matrix: Option<PdfMatrix>,
-    page_height: f64,
+    space: PageSpace,
     primitives: &mut Vec<GraphicPrimitive>,
     depth: usize,
 ) -> Result<(), PdfError> {
@@ -111,7 +114,7 @@ fn collect_object_graphics(
     }
     for object in objects {
         if let Some(path) = object.as_path_object() {
-            extract_path_graphics(path, parent_matrix, page_height, primitives)?;
+            extract_path_graphics(path, parent_matrix, space, primitives)?;
         } else if let Some(form) = object.as_x_object_form_object() {
             let form_matrix = form
                 .matrix()
@@ -121,13 +124,7 @@ fn collect_object_graphics(
                 None => form_matrix,
             };
             let children: Vec<PdfPageObject<'_>> = form.iter().collect();
-            collect_object_graphics(
-                &children,
-                Some(combined),
-                page_height,
-                primitives,
-                depth + 1,
-            )?;
+            collect_object_graphics(&children, Some(combined), space, primitives, depth + 1)?;
         }
     }
     Ok(())
@@ -136,7 +133,7 @@ fn collect_object_graphics(
 fn extract_path_graphics(
     path: &PdfPagePathObject<'_>,
     parent_matrix: Option<PdfMatrix>,
-    page_height: f64,
+    space: PageSpace,
     primitives: &mut Vec<GraphicPrimitive>,
 ) -> Result<(), PdfError> {
     let fill_mode = path.fill_mode().unwrap_or(PdfPathFillMode::None);
@@ -184,9 +181,11 @@ fn extract_path_graphics(
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
-        // PDFium uses a bottom-left origin; the rest of the pipeline uses
-        // a top-left origin.
-        let point = [x, page_height - y];
+        // PDFium uses a bottom-left origin; normalize to the page's canonical
+        // top-left space (including `/Rotate` handling).
+        let (raw_x, raw_y) = space.raw_point(x, y);
+        let (px, py) = space.to_canonical_point(raw_x, raw_y);
+        let point = [px, py];
         let close = segment.is_close();
 
         match segment.segment_type() {
