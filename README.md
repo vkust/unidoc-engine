@@ -14,7 +14,14 @@ PPTX / Markdown.
 [docs/superpowers/specs/2026-12-23-rust-universal-engine-design.md](https://github.com/vkust/PdfToAll/blob/4d38724/docs/superpowers/specs/2026-12-23-rust-universal-engine-design.md).
 Результаты бенчмарков, гейтов, упаковки и замеров холодного старта/RAM — в
 репозитории: [docs/benchmark.md](https://github.com/vkust/unidoc-engine/blob/main/docs/benchmark.md)
-(в zip-пакет не входит, см. «Упаковка»). Текущая версия — `0.2.6`.
+(в zip-пакет не входит, см. «Упаковка»). Текущая версия — `0.2.7`.
+
+## Обновление 0.2.7 (декорации сканов: печать, подписи, линейки)
+
+Проверено на `plan.pdf` (flow- и layout-DOCX, рендер Microsoft Word):
+
+- **Фон OCR-страниц (`ocr_support.rs`, `pdf_pipeline.rs`)**: `ocr_decoration_background` собирает из растра скана нетекстовые декорации — цветные чернила (синяя печать, синие рукописные подписи), длинные тёмные горизонтальные линейки (включая пересекающие текст — линии для подписей, жирная линейка под шапкой) — в прозрачный RGBA-слой `Page.background`. Тёмные глифы внутри OCR-боксов в слой не попадают (текст остаётся редактируемым), цветные пиксели сохраняются даже поверх боксов, области таблиц исключаются (сетку рисует таблица). Слой растягивается на страницу при рендере DOCX/PPTX: на `plan.pdf` стр. 1 восстановились печать, рукописные подписи, линии для подписей и жирная линейка под шапкой; стр. 2–6 (таблицы) слой не получают.
+- **Тесты**: `ocr_support::tests::decoration_background_keeps_stamp_and_rule_but_not_text`; `cargo test --workspace --locked` — **313 passed**; `cargo fmt --all -- --check` и `cargo clippy --locked --workspace --all-targets -- -D warnings` чистые. В `PdfToAll` 0.1.41 OCR-фон flow/layout-DOCX ставится page-anchored картинкой `behindDoc`.
 
 ## Обновление 0.2.6 (формулы и OCR-списки/таблицы)
 
