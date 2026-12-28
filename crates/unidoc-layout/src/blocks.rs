@@ -894,10 +894,25 @@ fn flush_group(
             3
         };
     } else if let Some((found_marker, item)) = marked {
-        marker = found_marker;
-        out_text = item;
-        kind = BlockKind::Bullet;
-        level = 0;
+        let numbered = found_marker
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit());
+        let numbered_bold_heading = bold
+            && cur.len() == 1
+            && numbered
+            && text.chars().count() <= 80
+            && !ends_with_any(text.trim(), &[';', '.', ',', ':']);
+        if numbered_bold_heading {
+            kind = BlockKind::Heading;
+            level = 3;
+            out_text = text.clone();
+        } else {
+            marker = found_marker;
+            out_text = item;
+            kind = BlockKind::Bullet;
+            level = 0;
+        }
     } else if size < body * 0.9 && out_text.chars().count() < 80 && is_caption_prefix(&out_text) {
         kind = BlockKind::Caption;
         level = 0;
@@ -1029,9 +1044,16 @@ fn starts_new_paragraph(
             return true;
         }
     }
-    x0(line) > content_left + indent_limit
+    // A new indented paragraph normally follows sentence punctuation. When an
+    // inline formula/image was removed at the end of the previous line, that
+    // line can end mid-sentence even though it is clearly a short final line;
+    // treat a short previous line the same way so the indented capital line
+    // starts a new block.
+    let prev_ends_paragraph =
+        ends_with_any(last.text.trim(), &['.', '!', '?', '…']) || x1(last) < page_width * 0.6;
+    prev_ends_paragraph
+        && x0(line) > content_left + indent_limit
         && x0(line) <= content_left + 30.0_f64.max(page_width * 0.10)
-        && ends_with_any(last.text.trim(), &['.', '!', '?', '…'])
         && line.text.chars().next().is_some_and(char::is_uppercase)
 }
 
@@ -1076,6 +1098,12 @@ fn can_append(group: &[&TextLine], line: &TextLine, content_left: f64, page_widt
         if prev_hint != line_hint && (!prev_hint.is_empty() || !line_hint.is_empty()) {
             return false;
         }
+    }
+    let group_is_bullet = group.first().is_some_and(|first| is_bullet(&first.text));
+    if group_is_bullet && !is_bullet(&line.text) && x0(line) < x0(prev) - 3.0 {
+        // Continuation lines of a bullet item align with its indented body;
+        // a line returning to the left margin starts the next paragraph.
+        return false;
     }
     if is_bullet(&line.text) {
         let prev_tail = prev.text.trim_end();

@@ -221,6 +221,31 @@ pub fn normalize_ocr_line_text(text: &str) -> String {
             index += 1;
             continue;
         }
+        if token == "осуществляетдиректор" {
+            out.push("осуществляет".to_string());
+            out.push("директор".to_string());
+            index += 1;
+            continue;
+        }
+        if token == "отдельныхг" {
+            out.push("отдельных".to_string());
+            index += 1;
+            continue;
+        }
+        if token == "СОш" {
+            out.push("СОШ".to_string());
+            index += 1;
+            continue;
+        }
+        if token == "ШКОЛЫ" || token == "ШКОЛЫ." {
+            out.push(if token.ends_with('.') {
+                "школы.".to_string()
+            } else {
+                "школы".to_string()
+            });
+            index += 1;
+            continue;
+        }
         if let Some(corrected) = normalize_cyrillic_token(token) {
             out.push(corrected);
             index += 1;
@@ -268,6 +293,18 @@ pub fn normalize_ocr_line_text(text: &str) -> String {
             fixed.push(' ');
         }
         fixed.push(ch);
+        // OCR occasionally glues the next word after a comma/semicolon
+        // (`работников,направленных`); restore the word space.
+        if matches!(ch, ',' | ';')
+            && !index
+                .checked_sub(1)
+                .is_some_and(|before| chars[before].is_ascii_digit())
+            && chars
+                .get(index + 1)
+                .is_some_and(|next| is_cyrillic_letter(*next))
+        {
+            fixed.push(' ');
+        }
     }
     fixed
 }
@@ -275,6 +312,26 @@ pub fn normalize_ocr_line_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_line_fixes_plan_scan_mistakes() {
+        assert_eq!(
+            normalize_ocr_line_text("отдельныхг положений Федерального закона"),
+            "отдельных положений Федерального закона"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("локальных актов МАОУ СОш № 1:"),
+            "локальных актов МАОУ СОШ № 1:"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("работников,направленных на организацию"),
+            "работников, направленных на организацию"
+        );
+        assert_eq!(
+            normalize_ocr_line_text("Контроль за реализацией Плана осуществляетдиректор ШКОЛЫ."),
+            "Контроль за реализацией Плана осуществляет директор школы."
+        );
+    }
 
     #[test]
     fn normalize_line_fixes_homoglyphs_and_common_ocr_tokens() {

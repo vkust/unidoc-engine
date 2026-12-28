@@ -78,6 +78,68 @@ fn merges_paragraph_lines_and_classifies_headings() {
 }
 
 #[test]
+fn short_line_then_indented_capital_starts_new_paragraph_without_period() {
+    // After an inline formula is cut out, the line before it can end without a
+    // period; a short previous line followed by an indented capital line still
+    // begins a new paragraph (the `Полет самолета...` paragraph after
+    // `которой устанавливается равенство [formula]`).
+    let lines = vec![
+        line(
+            "которой устанавливается равенство",
+            70.9,
+            113.9,
+            223.0,
+            10.0,
+            false,
+        ),
+        line(
+            "Полет самолета на первых режимах выполняется",
+            106.6,
+            128.1,
+            538.5,
+            10.0,
+            false,
+        ),
+        line(
+            "установившимся ламинарным воздушным потоком.",
+            70.9,
+            139.9,
+            538.5,
+            10.0,
+            false,
+        ),
+    ];
+    let blocks = classify_lines(&lines, 595.0, 842.0);
+    assert_eq!(blocks.len(), 2, "blocks: {blocks:?}");
+    assert_eq!(blocks[0].text, "которой устанавливается равенство");
+    assert!(blocks[1].text.starts_with("Полет самолета"));
+}
+
+#[test]
+fn bold_numbered_section_line_is_heading_not_bullet() {
+    let lines = vec![line("2. Цели и задачи", 73.9, 580.0, 176.8, 10.9, true)];
+    let blocks = classify_lines(&lines, 595.0, 842.0);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].kind, BlockKind::Heading);
+    assert_eq!(blocks[0].text, "2. Цели и задачи");
+    assert!(blocks[0].marker.is_empty());
+}
+
+#[test]
+fn bullet_continuation_stops_at_left_margin_paragraph() {
+    let lines = vec![
+        line("• item one starts here", 104.0, 100.0, 550.0, 11.0, false),
+        line("continued continuation;", 120.0, 113.0, 550.0, 11.0, false),
+        line("1.2. Next body paragraph", 83.0, 130.0, 550.0, 11.0, false),
+    ];
+    let blocks = classify_lines(&lines, 595.0, 842.0);
+    assert_eq!(blocks.len(), 2, "blocks: {blocks:?}");
+    assert_eq!(blocks[0].kind, BlockKind::Bullet);
+    assert_eq!(blocks[0].lines.len(), 2);
+    assert!(blocks[1].text.starts_with("1.2."));
+}
+
+#[test]
 fn list_markers_and_non_lists() {
     assert_eq!(
         match_list_marker("• Replace the form"),

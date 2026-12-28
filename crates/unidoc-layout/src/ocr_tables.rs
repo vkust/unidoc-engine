@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use image::{Rgb, RgbImage};
-use unidoc_model::{BBox, Block, BlockKind, Table, TableCell, TextRun};
+use unidoc_model::{normalize_ocr_line_text, BBox, Block, BlockKind, Table, TableCell, TextRun};
 
 use crate::ocr_layout::{
     estimate_line_style, estimate_line_style_on_fill, line_rotation, LineStyle, OcrLayoutContext,
@@ -928,6 +928,8 @@ struct CellContent {
     max_y: f64,
     /// Dominant vertical text rotation (`0`/`90`/`270`) of the cell's lines.
     rotation: f64,
+    /// Median vertical pitch between source OCR text lines (page points).
+    line_pitch: f64,
 }
 
 fn is_vertical_rotation(rotation: f64) -> bool {
@@ -984,6 +986,7 @@ fn build_cell_content(
         min_y: 0.0,
         max_y: 0.0,
         rotation: 0.0,
+        line_pitch: 0.0,
     };
     if pieces.is_empty() {
         return empty;
@@ -1021,6 +1024,26 @@ fn build_cell_content(
         }
     }
 
+    let row_centers: Vec<f64> = rows
+        .iter()
+        .filter(|row| !row.is_empty())
+        .map(|row| {
+            let sum = row.iter().map(|&index| pieces[index].center_y).sum::<f64>();
+            let center = sum / row.len() as f64;
+            ctx.map.oy + center * ctx.map.sy
+        })
+        .collect();
+    let mut pitch_values: Vec<f64> = row_centers
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|value| value.is_finite() && *value > 0.5)
+        .collect();
+    let line_pitch = if pitch_values.is_empty() {
+        0.0
+    } else {
+        pitch_values.sort_by(|a, b| a.total_cmp(b));
+        round2(pitch_values[pitch_values.len() / 2])
+    };
     let mut lines_out: Vec<String> = Vec::with_capacity(rows.len());
     let mut runs: Vec<TextRun> = Vec::new();
     let mut styles: Vec<LineStyle> = Vec::with_capacity(pieces.len());
@@ -1093,6 +1116,13 @@ fn build_cell_content(
     let font_size = round1(median_f64(
         styles.iter().map(|style| style.font_size).collect(),
     ));
+    // Per-line OCR box heights jitter several points; keep one cell font size
+    // (the median) so runs/lines inside a cell stay typographically uniform.
+    for run in &mut runs {
+        if !run.text.trim().is_empty() && run.font_size > 0.0 {
+            run.font_size = font_size;
+        }
+    }
     let mut rotation = 0.0;
     let mut rotation_count = 0usize;
     for (value, count) in rotations {
@@ -1112,6 +1142,7 @@ fn build_cell_content(
         min_y,
         max_y,
         rotation,
+        line_pitch,
     }
 }
 
@@ -1136,6 +1167,54 @@ struct CellEntry {
     right_gap: f64,
     fill: String,
     rotation: f64,
+    line_pitch: f64,
+}
+
+/// Snap noisy per-cell OCR font sizes to the table's weighted median when
+/// they stay within +/-25% (detector box height varies noticeably between
+/// lines, but a printed table body normally uses one type size).
+fn snap_ocr_table_font_sizes(entries: &mut [CellEntry]) {
+    let mut buckets: Vec<(f64, usize)> = Vec::new();
+    let mut total = 0usize;
+    for entry in entries.iter() {
+        if entry.text.trim().is_empty() || !entry.font_size.is_finite() || entry.font_size <= 0.0 {
+            continue;
+        }
+        let size = round1(entry.font_size);
+        let weight = entry.text.chars().count();
+        total += weight;
+        if let Some(found) = buckets.iter_mut().find(|(known, _)| *known == size) {
+            found.1 += weight;
+        } else {
+            buckets.push((size, weight));
+        }
+    }
+    if total == 0 || buckets.is_empty() {
+        return;
+    }
+    buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cumulative = 0usize;
+    let mut median = buckets[0].0;
+    for (size, weight) in &buckets {
+        cumulative += *weight;
+        if cumulative * 2 >= total {
+            median = *size;
+            break;
+        }
+    }
+    for entry in entries.iter_mut() {
+        if entry.text.trim().is_empty() || !entry.font_size.is_finite() {
+            continue;
+        }
+        if (entry.font_size - median).abs() <= 0.25 * median {
+            entry.font_size = median;
+            for run in &mut entry.runs {
+                if !run.text.trim().is_empty() && run.font_size > 0.0 {
+                    run.font_size = median;
+                }
+            }
+        }
+    }
 }
 
 fn header_token_matches(lower_text: &str, token: &str) -> bool {
@@ -1336,8 +1415,11 @@ fn assemble_table(
             right_gap,
             fill,
             rotation: content.rotation,
+            line_pitch: content.line_pitch,
         });
     }
+
+    snap_ocr_table_font_sizes(&mut entries);
 
     // Header row detection: a filled first row or header vocabulary marks row
     // 0 as a header (continuation tables may start with data rows, so row 0 is
@@ -1470,7 +1552,7 @@ fn assemble_table(
             pad_top: round2(entry.pad_top),
             pad_bottom: round2(entry.pad_bottom),
             valign: String::new(),
-            line_pitch: 0.0,
+            line_pitch: entry.line_pitch,
             rotation: entry.rotation,
             runs: entry.runs,
         });
@@ -1773,13 +1855,14 @@ fn strong_numeric_like(text: &str) -> bool {
 }
 
 fn cell_text(lines: &[OcrLineInput], indices: &[usize]) -> String {
-    indices
+    let joined = indices
         .iter()
         .filter_map(|&index| lines.get(index))
         .map(|line| clean_ocr_cell_line(&line.text))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    normalize_ocr_line_text(&joined)
 }
 
 #[derive(Debug, Clone)]

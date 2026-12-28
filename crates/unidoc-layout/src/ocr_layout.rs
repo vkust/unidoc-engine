@@ -864,6 +864,7 @@ pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
         members.sort_by(|&a, &b| lines[a].bbox[0].total_cmp(&lines[b].bbox[0]));
         let first = &lines[members[0]];
         let mut text = String::new();
+        let mut prev_bbox: Option<BBox> = None;
         let mut confidence = 0.0_f64;
         let mut weight = 0usize;
         let mut quad = first.quad;
@@ -877,7 +878,49 @@ pub fn merge_ocr_lines(lines: &[OcrLineInput]) -> Vec<OcrLineInput> {
         }
         for &index in &members {
             let line = &lines[index];
+            if let Some(previous) = prev_bbox {
+                let overlap = previous[2].min(line.bbox[2]) - previous[0].max(line.bbox[0]);
+                let min_height = (previous[3] - previous[1])
+                    .min(line.bbox[3] - line.bbox[1])
+                    .max(1.0);
+                if overlap > 0.35 * min_height {
+                    let left_trimmed = text.trim_end();
+                    let last = left_trimmed.chars().last();
+                    let right_trimmed = line.text.trim_start();
+                    let first = right_trimmed.chars().next();
+                    let last_is_standalone =
+                        left_trimmed
+                            .char_indices()
+                            .next_back()
+                            .is_some_and(|(drop_index, _)| {
+                                drop_index == 0
+                                    || left_trimmed[..drop_index]
+                                        .chars()
+                                        .next_back()
+                                        .is_some_and(char::is_whitespace)
+                            });
+                    let right_first_token_long = right_trimmed
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|token| token.chars().count() > 1);
+                    if last.is_some()
+                        && last == first
+                        && last_is_standalone
+                        && right_first_token_long
+                        && last.is_some_and(|ch| ch.is_alphanumeric())
+                    {
+                        let trimmed_len = left_trimmed.len();
+                        if let Some((drop_index, _)) =
+                            text[..trimmed_len].char_indices().next_back()
+                        {
+                            text.truncate(drop_index);
+                            text = text.trim_end().to_string();
+                        }
+                    }
+                }
+            }
             text = join_line_text(&text, &line.text);
+            prev_bbox = Some(line.bbox);
             let chars = line.text.chars().count().max(1);
             confidence += f64::from(line.confidence) * chars as f64;
             weight += chars;
@@ -1024,6 +1067,216 @@ pub(crate) fn line_rotation(line: &OcrLineInput) -> f64 {
     snap((-dy).atan2(dx).to_degrees())
 }
 
+/// Largest share of the line height a detected bullet blob may occupy.
+const BULLET_MAX_RATIO: f64 = 0.55;
+const BULLET_MIN_RATIO: f64 = 0.12;
+/// How far left of the OCR text box a bullet mark is searched (line heights).
+const BULLET_WINDOW_BEFORE: f64 = 2.2;
+/// Small right allowance so a box already containing the bullet (the first
+/// list item often has the mark inside its OCR box) still finds its blob.
+const BULLET_WINDOW_AFTER: f64 = 0.45;
+const BULLET_INSIDE_RIGHT_LIMIT: f64 = 0.45;
+
+fn is_bullet_glyph_char(ch: char) -> bool {
+    matches!(ch, '•' | '·' | '●' | '▪' | '◦' | '‣' | '∙' | '■' | '◆')
+}
+
+fn has_bullet_prefix(text: &str) -> bool {
+    text.trim_start()
+        .chars()
+        .next()
+        .is_some_and(is_bullet_glyph_char)
+}
+
+/// Find a compact dark round/square bullet blob near the line's left edge.
+///
+/// PP-OCR's detector misses the small bullet dots on most list items (or reads
+/// the first one as `i •` and drops the rest as tiny noise), so the mark is
+/// recovered from the page raster instead.
+fn detect_bullet_blob(image: &RgbImage, line: &OcrLineInput, already: bool) -> Option<BBox> {
+    let [x0, top, x1, bottom] = line.bbox;
+    if ![x0, top, x1, bottom].iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let height = bottom - top;
+    if height < 8.0 {
+        return None;
+    }
+    let (width, image_height) = image.dimensions();
+    let wx0 = (x0 - BULLET_WINDOW_BEFORE * height).floor().max(0.0) as u32;
+    let wx1 = (x0 + BULLET_WINDOW_AFTER * height)
+        .ceil()
+        .clamp(wx0 as f64 + 1.0, f64::from(width)) as u32;
+    let wy0 = top.floor().max(0.0) as u32;
+    let wy1 = bottom.ceil().clamp(0.0, f64::from(image_height)) as u32;
+    if wx1 <= wx0 || wy1 <= wy0 {
+        return None;
+    }
+    let window_width = (wx1 - wx0) as usize;
+    let window_height = (wy1 - wy0) as usize;
+    let mut visited = vec![false; window_width * window_height];
+    let dark = |px: u32, py: u32| pixel_luma(image.get_pixel(px, py)) < INK_LUMA;
+    let mut best: Option<(usize, BBox)> = None;
+    for yy in 0..window_height {
+        for xx in 0..window_width {
+            let slot = yy * window_width + xx;
+            if visited[slot] {
+                continue;
+            }
+            let px = wx0 + xx as u32;
+            let py = wy0 + yy as u32;
+            if !dark(px, py) {
+                visited[slot] = true;
+                continue;
+            }
+            let mut stack = vec![(xx, yy)];
+            visited[slot] = true;
+            let mut min_x = xx;
+            let mut max_x = xx;
+            let mut min_y = yy;
+            let mut max_y = yy;
+            let mut count = 0usize;
+            while let Some((cx, cy)) = stack.pop() {
+                count += 1;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = cx as i32 + dx;
+                        let ny = cy as i32 + dy;
+                        if nx < 0
+                            || ny < 0
+                            || nx >= window_width as i32
+                            || ny >= window_height as i32
+                        {
+                            continue;
+                        }
+                        let nslot = ny as usize * window_width + nx as usize;
+                        if visited[nslot] {
+                            continue;
+                        }
+                        if !dark(wx0 + nx as u32, wy0 + ny as u32) {
+                            continue;
+                        }
+                        visited[nslot] = true;
+                        stack.push((nx as usize, ny as usize));
+                    }
+                }
+            }
+            let blob_width = (max_x - min_x + 1) as f64;
+            let blob_height = (max_y - min_y + 1) as f64;
+            let width_ratio = blob_width / height;
+            let height_ratio = blob_height / height;
+            if !(BULLET_MIN_RATIO..=BULLET_MAX_RATIO).contains(&width_ratio)
+                || !(BULLET_MIN_RATIO..=BULLET_MAX_RATIO).contains(&height_ratio)
+            {
+                continue;
+            }
+            let aspect = blob_width / blob_height;
+            if !(0.45..=2.2).contains(&aspect) {
+                continue;
+            }
+            let fill = count as f64 / (blob_width * blob_height);
+            if fill < 0.35 {
+                continue;
+            }
+            let blob = [
+                f64::from(wx0) + min_x as f64,
+                f64::from(wy0) + min_y as f64,
+                f64::from(wx0) + max_x as f64 + 1.0,
+                f64::from(wy0) + max_y as f64 + 1.0,
+            ];
+            let center_y = (blob[1] + blob[3]) / 2.0;
+            if center_y < top + 0.12 * height || center_y > bottom - 0.12 * height {
+                continue;
+            }
+            let right_limit = if already {
+                x0 + BULLET_INSIDE_RIGHT_LIMIT * height
+            } else {
+                x0 - 0.03 * height
+            };
+            if blob[2] > right_limit {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(score, _)| count > *score) {
+                best = Some((count, blob));
+            }
+        }
+    }
+    best.map(|(_, blob)| blob)
+}
+
+/// Shrink the OCR detector box horizontally to the line's actual ink columns.
+///
+/// DBNet unclipping adds 1-6pt of horizontal padding (varying per line), which
+/// shifts left indents and justified right edges; keeping the vertical box
+/// unchanged preserves the calibrated font-size estimate.
+fn tighten_line_horizontal_bbox(image: &RgbImage, line: &mut OcrLineInput) {
+    let [x0, top, x1, bottom] = line.bbox;
+    if ![x0, top, x1, bottom].iter().all(|value| value.is_finite()) {
+        return;
+    }
+    let height = bottom - top;
+    if height <= 0.0 || x1 <= x0 {
+        return;
+    }
+    let (width, image_height) = image.dimensions();
+    let sx0 = x0.floor().clamp(0.0, f64::from(width)) as u32;
+    let sx1 = x1.ceil().clamp(0.0, f64::from(width)) as u32;
+    let sy0 = top.floor().clamp(0.0, f64::from(image_height)) as u32;
+    let sy1 = bottom.ceil().clamp(0.0, f64::from(image_height)) as u32;
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return;
+    }
+    let mut min_x: Option<u32> = None;
+    'columns: for x in sx0..sx1 {
+        for y in sy0..sy1 {
+            if pixel_luma(image.get_pixel(x, y)) < INK_LUMA {
+                min_x = Some(x);
+                break 'columns;
+            }
+        }
+    }
+    let max_pad = 0.6 * height;
+    if let Some(min_x) = min_x {
+        let ink_x0 = f64::from(min_x);
+        if ink_x0 > x0 && ink_x0 - x0 <= max_pad {
+            line.bbox[0] = ink_x0;
+        }
+    }
+}
+
+/// First dark text column after the bullet blob (pixel x), falling back to
+/// `fallback` when scanning finds no ink.
+fn bullet_text_start_x(image: &RgbImage, line: &OcrLineInput, blob: BBox, fallback: f64) -> f64 {
+    let (_width, image_height) = image.dimensions();
+    let x0 = (blob[2] + 1.0).max(0.0) as u32;
+    let x1 = line.bbox[2]
+        .ceil()
+        .clamp(x0 as f64, f64::from(image.width())) as u32;
+    let y0 = line.bbox[1].floor().max(0.0) as u32;
+    let y1 = line.bbox[3]
+        .ceil()
+        .clamp(f64::from(y0), f64::from(image_height)) as u32;
+    for x in x0..x1 {
+        let mut ink = 0u32;
+        for y in y0..y1 {
+            if pixel_luma(image.get_pixel(x, y)) < INK_LUMA {
+                ink += 1;
+                if ink >= 2 {
+                    return f64::from(x);
+                }
+            }
+        }
+    }
+    fallback
+}
+
 /// Measure and map OCR text lines into styled page-space [`TextLine`]s.
 ///
 /// Boxes of one visual line are merged first ([`merge_ocr_lines`]). Each line
@@ -1036,6 +1289,28 @@ pub(crate) fn line_rotation(line: &OcrLineInput) -> f64 {
 pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec<TextLine> {
     let mut merged = merge_ocr_lines(lines);
     drop_tiny_noise_lines(&mut merged);
+    let mut marker_body_page: Vec<f64> = vec![0.0; merged.len()];
+    for (index, line) in merged.iter_mut().enumerate() {
+        let already = has_bullet_prefix(&line.text);
+        if let Some(blob) = detect_bullet_blob(ctx.image, line, already) {
+            let fallback = if already {
+                (blob[2] + 0.45 * (line.bbox[3] - line.bbox[1])).min(line.bbox[2])
+            } else {
+                line.bbox[0]
+            };
+            let text_x = bullet_text_start_x(ctx.image, line, blob, fallback);
+            marker_body_page[index] =
+                ctx.map
+                    .map_bbox([text_x, line.bbox[1], text_x, line.bbox[3]])[0];
+            if !already {
+                line.text = format!("• {}", line.text.trim_start());
+            }
+            if blob[0] < line.bbox[0] {
+                line.bbox[0] = blob[0];
+            }
+        }
+        tighten_line_horizontal_bbox(ctx.image, line);
+    }
     let mut prepared: Vec<(&OcrLineInput, Option<CropStats>)> = Vec::with_capacity(merged.len());
     let mut e1_values: Vec<f64> = Vec::new();
     for line in &merged {
@@ -1047,7 +1322,7 @@ pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec
     }
     let bold_threshold = page_bold_threshold(&mut e1_values);
     let mut text_lines: Vec<TextLine> = Vec::with_capacity(prepared.len());
-    for (line, stats) in prepared {
+    for (index, (line, stats)) in prepared.into_iter().enumerate() {
         let style = build_line_style(ctx.image, line.bbox, &ctx.map, stats, bold_threshold);
         let page_bbox = ctx.map.map_bbox(line.bbox);
         let run = TextRun {
@@ -1063,7 +1338,7 @@ pub fn ocr_text_lines(lines: &[OcrLineInput], ctx: &OcrLayoutContext<'_>) -> Vec
             text: line.text.clone(),
             bbox: page_bbox,
             baseline: 0.0,
-            marker_body_x: 0.0,
+            marker_body_x: marker_body_page.get(index).copied().unwrap_or(0.0),
             font_size: style.font_size,
             font_name: FONT_NAME.to_string(),
             bold: style.bold,
@@ -1360,5 +1635,66 @@ mod tests {
         ];
         drop_tiny_noise_lines(&mut with_digit);
         assert_eq!(with_digit.len(), 5);
+    }
+
+    #[test]
+    fn merge_ocr_lines_dedupes_overlapping_boundary_character() {
+        // Detector boxes can overlap so the left fragment also captured the
+        // first letter of the next word (`...эффективности у` + `управления,`).
+        let lines = vec![
+            ocr_input("alpha u", [100.0, 100.0, 300.0, 120.0]),
+            ocr_input("upstream gamma", [280.0, 100.0, 360.0, 120.0]),
+        ];
+        let merged = merge_ocr_lines(&lines);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "alpha upstream gamma");
+    }
+
+    #[test]
+    fn ocr_bullet_blobs_become_separate_bullet_blocks() {
+        use image::Rgb;
+        use unidoc_model::BlockKind;
+        let mut img = RgbImage::from_pixel(600, 300, Rgb([255, 255, 255]));
+        for (bx, by) in [(60u32, 108u32), (60, 178)] {
+            for y in by..by + 12 {
+                for x in bx..bx + 12 {
+                    img.put_pixel(x, y, Rgb([0, 0, 0]));
+                }
+            }
+        }
+        for x in 85..220u32 {
+            for y in 112..118 {
+                img.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        for x in 85..220u32 {
+            for y in 182..188 {
+                img.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        let ctx = OcrLayoutContext {
+            image: &img,
+            page_width: 600.0,
+            page_height: 300.0,
+            map: RectMap {
+                sx: 1.0,
+                sy: 1.0,
+                ox: 0.0,
+                oy: 0.0,
+            },
+        };
+        let lines = vec![
+            ocr_input("First item", [85.0, 100.0, 300.0, 130.0]),
+            ocr_input("Second item", [85.0, 170.0, 300.0, 200.0]),
+        ];
+        let blocks = ocr_blocks(&lines, &ctx);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(blocks.iter().all(|block| block.kind == BlockKind::Bullet));
+        assert!(blocks.iter().all(|block| block.marker == "•"));
+        assert_eq!(blocks[0].text, "First item");
+        assert_eq!(blocks[1].text, "Second item");
+        assert!(blocks[0].lines[0].text.starts_with("• "));
+        assert!(blocks[0].lines[0].marker_body_x >= 84.0);
+        assert!(blocks[0].lines[0].bbox[0] <= 60.5);
     }
 }

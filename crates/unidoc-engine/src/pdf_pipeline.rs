@@ -39,7 +39,9 @@ struct DigitalPage {
     image_blocks: Vec<Block>,
     /// Raster figures and rendered vector figure regions. Text blocks whose
     /// centres fall inside their expanded box are figure labels, not body text.
-    figure_boxes: Vec<BBox>,
+    /// Rendered formula regions are excluded so an adjacent prose line above a
+    /// formula is not swallowed.
+    label_boxes: Vec<BBox>,
     background: Option<ImageAsset>,
 }
 
@@ -211,6 +213,7 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
         // figure and do not contaminate column-gutter detection.
         let merged_regions = merge_figure_regions(&graphic_regions);
         let mut render_regions = merged_regions.clone();
+        let label_regions = merged_regions.len();
         for formula in formula_regions(&chars, &table_boxes, &figure_boxes, width, height) {
             if !render_regions
                 .iter()
@@ -230,6 +233,13 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                 block.image = Some(asset);
                 Some(block)
             });
+        let mut label_boxes = figure_boxes.clone();
+        label_boxes.extend(
+            rendered_regions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, region)| (index < label_regions).then_some(*region)),
+        );
         figure_boxes.extend(rendered_regions.iter().copied());
         // Vector grids drawn inside a rendered figure are diagram boxes, not tables.
         tables.retain(|table| !table_inside_boxes(table.bbox, &figure_boxes));
@@ -269,7 +279,7 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
             raw_lines,
             tables,
             image_blocks,
-            figure_boxes,
+            label_boxes,
             background,
         }));
     }
@@ -332,7 +342,7 @@ pub fn parse_pdf(path: &Path, opts: &ParseOptions) -> Result<Document, EngineErr
                 digital_index += 1;
 
                 let mut blocks = classify_lines(&lines, digital.width, digital.height);
-                blocks.retain(|block| keep_block_outside_figures(block, &digital.figure_boxes));
+                blocks.retain(|block| keep_block_outside_figures(block, &digital.label_boxes));
                 blocks.extend(digital.tables);
                 blocks.extend(digital.image_blocks);
                 let blocks = reading_order(blocks, digital.width);
@@ -855,7 +865,7 @@ fn is_numeric_chart_glyph(ch: &PdfChar) -> bool {
 }
 
 /// Maximum dot-to-dot horizontal gap inside one formula cluster (points).
-const FORMULA_HGAP: f64 = 11.0;
+const FORMULA_HGAP: f64 = 12.0;
 /// Maximum vertical gap between main line and superscript/subscript parts.
 /// Loose glyph boxes already extend above/below the baseline, so a larger
 /// window merges neighboring prose lines (gap ~1.5-2.5pt) into the formula.
@@ -925,6 +935,47 @@ fn is_formula_seed(ch: &PdfChar) -> bool {
     is_math_font_name(&ch.font_name) || is_math_symbol_char(c)
 }
 
+/// Ordinary upright text glyphs (body prose) are never part of a formula
+/// cluster. Letting them join lets one seed swallow a whole prose line when a
+/// denominator/radical touches its first word, after which the oversized
+/// cluster is rejected and the formula falls back to broken text lines.
+fn is_plain_upright_letter(ch: &PdfChar) -> bool {
+    let Some(c) = char_math_text(ch) else {
+        return false;
+    };
+    c.is_alphabetic() && !ch.italic && !is_math_font_name(&ch.font_name)
+}
+
+/// True for stacked inline structures (fractions, radicals, sub/superscripts
+/// around a symbol) that linear Word text cannot reproduce on a baseline.
+/// A single inline superscript (`y²`) stays ordinary editable text.
+fn formula_is_stacked(members: &[usize], chars: &[PdfChar]) -> bool {
+    let mut max_size = 0.0f64;
+    let mut min_baseline = f64::INFINITY;
+    let mut max_baseline = f64::NEG_INFINITY;
+    let mut bbox = chars[members[0]].bbox;
+    for &index in members {
+        let ch = &chars[index];
+        bbox = union_bbox(bbox, ch.bbox);
+        if ch.font_size.is_finite() && ch.font_size > max_size {
+            max_size = ch.font_size;
+        }
+        if ch.baseline.is_finite() && ch.baseline > 0.0 {
+            min_baseline = min_baseline.min(ch.baseline);
+            max_baseline = max_baseline.max(ch.baseline);
+        }
+    }
+    if max_size <= 0.0 {
+        return false;
+    }
+    let baseline_span = if max_baseline.is_finite() && min_baseline.is_finite() {
+        max_baseline - min_baseline
+    } else {
+        0.0
+    };
+    baseline_span > 1.15 * max_size || (bbox[3] - bbox[1]) > 2.2 * max_size
+}
+
 fn char_available_for_formula(
     ch: &PdfChar,
     table_boxes: &[BBox],
@@ -957,21 +1008,71 @@ fn char_available_for_formula(
         .any(|bbox| point_in_bbox(bbox, cx, cy, 1.0))
 }
 
+fn char_math_styled(ch: &PdfChar) -> bool {
+    ch.italic || is_math_font_name(&ch.font_name)
+}
+
+fn char_is_plain_punctuation(ch: &PdfChar) -> bool {
+    let Some(c) = char_math_text(ch) else {
+        return false;
+    };
+    !c.is_alphanumeric() && !ch.italic && !is_math_font_name(&ch.font_name)
+}
+
+fn char_is_digit(ch: &PdfChar) -> bool {
+    char_math_text(ch).is_some_and(|c| c.is_ascii_digit())
+}
+
 fn formula_chars_close(a: &PdfChar, b: &PdfChar) -> bool {
+    let max_size = a.font_size.max(b.font_size).max(1.0);
+    let min_size = a.font_size.min(b.font_size).max(0.0);
     let hgap = (b.bbox[0] - a.bbox[2]).max(a.bbox[0] - b.bbox[2]).max(0.0);
     if hgap > FORMULA_HGAP {
         return false;
     }
+    // Prose punctuation next to a formula (a sentence period/opening paren
+    // after the closing token) is separated by a word space; formula
+    // punctuation touches its neighboring glyphs.
+    if (char_is_plain_punctuation(a) || char_is_plain_punctuation(b)) && hgap > 0.5 * max_size {
+        return false;
+    }
     let vgap = (b.bbox[1] - a.bbox[3]).max(a.bbox[1] - b.bbox[3]).max(0.0);
+    let both_baselines = a.baseline > 0.0 && b.baseline > 0.0;
+    let baseline_diff = if both_baselines {
+        (a.baseline - b.baseline).abs()
+    } else {
+        0.0
+    };
     if vgap <= FORMULA_VGAP {
-        return true;
+        // Ordinary adjacent text lines overlap vertically through loose glyph
+        // boxes; only allow a cross-baseline link for scripts, math-styled
+        // stacked glyphs or aligned stacked digits.
+        if baseline_diff <= 0.8 * max_size {
+            return true;
+        }
+        if char_math_styled(a) && char_math_styled(b) {
+            return true;
+        }
+        if (char_is_digit(a) && (char_math_styled(b) || char_is_digit(b)))
+            || (char_is_digit(b) && char_math_styled(a))
+        {
+            return true;
+        }
+        if min_size < 0.8 * max_size && hgap <= 0.6 * max_size {
+            return true;
+        }
+        let overlap = a.bbox[2].min(b.bbox[2]) - a.bbox[0].max(b.bbox[0]);
+        if overlap <= 0.0 && hgap <= 0.2 * max_size && char_is_digit(a) && char_is_digit(b) {
+            return true;
+        }
+        let wider = (a.bbox[2] - a.bbox[0]).max(b.bbox[2] - b.bbox[0]);
+        return overlap > 0.0 && overlap >= 0.5 * wider;
     }
     // Fraction numerators/denominators and superscripts can have a loose-box
     // gap larger than VGAP while still belonging to the same formula; their
     // baselines stay within roughly one em. Prose lines below are farther
     // apart (about 1.5x the font size for 10-12pt text).
-    let max_size = a.font_size.max(b.font_size).max(1.0);
-    a.baseline > 0.0 && b.baseline > 0.0 && (a.baseline - b.baseline).abs() <= 1.15 * max_size
+    both_baselines && baseline_diff <= 1.15 * max_size
 }
 
 fn merge_formula_regions(regions: &mut Vec<BBox>, page_width: f64) -> Vec<BBox> {
@@ -1163,38 +1264,51 @@ fn formula_regions(
     if eligible.is_empty() {
         return Vec::new();
     }
-    let seeds: Vec<usize> = eligible
-        .iter()
-        .copied()
-        .filter(|&index| is_formula_seed(&chars[index]))
-        .collect();
-    if seeds.is_empty() {
+    if !eligible.iter().any(|&index| is_formula_seed(&chars[index])) {
         return Vec::new();
     }
 
-    let mut used = vec![false; chars.len()];
+    // Cluster only math-like glyphs; ordinary upright letters act as barriers
+    // so a denominator touching the first word of a prose line cannot pull the
+    // whole line into the candidate cluster.
+    let cluster_eligible: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|&index| !is_plain_upright_letter(&chars[index]))
+        .collect();
+    if cluster_eligible.is_empty() {
+        return Vec::new();
+    }
+
+    let mut visited = vec![false; chars.len()];
     let mut regions: Vec<BBox> = Vec::new();
-    for seed in seeds {
-        if used[seed] {
+    for &start in &cluster_eligible {
+        if visited[start] {
             continue;
         }
-        used[seed] = true;
-        let mut queue = vec![seed];
+        visited[start] = true;
+        let mut stack = vec![start];
         let mut members: Vec<usize> = Vec::new();
         let mut overflow = false;
-        while let Some(index) = queue.pop() {
+        while let Some(index) = stack.pop() {
             members.push(index);
             if members.len() > FORMULA_MAX_CHARS {
                 overflow = true;
                 break;
             }
-            for &candidate in &eligible {
-                if used[candidate] || !formula_chars_close(&chars[index], &chars[candidate]) {
+            for &candidate in &cluster_eligible {
+                if visited[candidate] || !formula_chars_close(&chars[index], &chars[candidate]) {
                     continue;
                 }
-                used[candidate] = true;
-                queue.push(candidate);
+                visited[candidate] = true;
+                stack.push(candidate);
             }
+        }
+        if members.is_empty()
+            || !members.iter().any(|&index| is_formula_seed(&chars[index]))
+            || !members.iter().any(|&index| char_math_styled(&chars[index]))
+        {
+            continue;
         }
         if overflow || members.len() < 2 || formula_is_prose_heavy(&members, chars) {
             continue;
@@ -1203,13 +1317,15 @@ fn formula_regions(
             continue;
         };
         // An inline formula inside a prose line has ordinary characters just
-        // left/right on the same baseline. Keep those as text to avoid
-        // splitting the sentence around a separate image block.
+        // left/right on the same baseline. Simple inline superscripts stay
+        // editable text (existing behavior); only stacked structures
+        // (fractions, radicals, multi-baseline scripts) become an image region.
         let inline = eligible.iter().copied().any(|candidate| {
             !members.contains(&candidate)
                 && formula_has_inline_neighbors(&members, candidate, chars, region)
         });
-        if inline {
+        let stacked = formula_is_stacked(&members, chars);
+        if inline && !stacked {
             continue;
         }
         let region = extend_with_equation_number(region, &members, chars, &eligible, width, height);
@@ -1995,6 +2111,196 @@ mod tests {
             false,
         )];
         assert!(formula_regions(&outside, &[], &[], 595.0, 842.0).is_empty());
+    }
+
+    #[test]
+    fn formula_regions_detects_stacked_inline_fractions_without_prose_leak() {
+        // Inline ratios `dNп/dV > dNп/dV` inside a prose line: the upright
+        // body-size words to the right must not be absorbed (that used to make
+        // the cluster overflow and leave numerators/denominators as stray
+        // text lines). The fraction itself is a stacked formula and belongs
+        // in one image region.
+        let mut chars = vec![
+            fchar(
+                "d",
+                [73.8, 735.1, 79.8, 747.0],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "N",
+                [79.8, 735.1, 87.8, 747.0],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "n",
+                [88.7, 741.5, 92.2, 748.5],
+                7.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(">", [97.4, 741.7, 104.0, 753.6], 12.0, "SymbolMT", false),
+            fchar(
+                "d",
+                [107.7, 735.1, 113.7, 747.0],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "N",
+                [113.7, 735.1, 121.7, 747.0],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "n",
+                [122.7, 741.5, 126.2, 748.5],
+                7.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                ".",
+                [129.3, 742.8, 132.3, 754.7],
+                11.9,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                "d",
+                [76.3, 752.0, 82.3, 763.9],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "V",
+                [82.3, 752.0, 89.6, 763.9],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "d",
+                [110.2, 752.0, 116.2, 763.9],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                "V",
+                [116.2, 752.0, 123.5, 763.9],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar(
+                ".",
+                [133.9, 754.4, 136.4, 764.3],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+        ];
+        // Prose line starting right after the second ratio.
+        let prose = "Интервал вторых режимов";
+        let mut x = 139.0;
+        for ch in prose.chars() {
+            chars.push(fchar(
+                &ch.to_string(),
+                [x, 754.4, x + 5.0, 764.3],
+                10.0,
+                "Times New Roman",
+                false,
+            ));
+            x += 5.5;
+        }
+        let regions = formula_regions(&chars, &[], &[], 595.0, 842.0);
+        assert_eq!(regions.len(), 1, "regions: {regions:?}");
+        let region = regions[0];
+        assert!(region[0] <= 74.5, "{region:?}");
+        assert!(region[2] >= 130.0 && region[2] <= 140.0, "{region:?}");
+        // Upright prose glyphs to the right stay outside the formula image.
+        assert!(!center_inside(region, 145.0, 759.3), "{region:?}");
+    }
+
+    #[test]
+    fn formula_regions_merges_leading_assignment_v_equals() {
+        // Display formula `V = sqrt(...)`: the assignment `V =` sits 11.4pt
+        // left of the radical glyphs; it must join the same image region
+        // instead of being emitted as a stray heading below the formula.
+        let chars = vec![
+            fchar(
+                "V",
+                [205.0, 581.0, 212.3, 596.9],
+                12.0,
+                "Times New Roman",
+                true,
+            ),
+            fchar("=", [216.7, 581.4, 223.3, 596.8], 12.0, "SymbolMT", false),
+            fchar("ρ", [234.7, 581.0, 242.7, 596.9], 12.0, "SymbolMT", false),
+            fchar(
+                "0",
+                [240.9, 593.0, 246.9, 602.0],
+                7.0,
+                "Times New Roman",
+                false,
+            ),
+        ];
+        let regions = formula_regions(&chars, &[], &[], 595.0, 842.0);
+        assert_eq!(regions.len(), 1, "regions: {regions:?}");
+        let region = regions[0];
+        assert!(region[0] <= 203.5, "assignment not included: {region:?}");
+        assert!(region[2] >= 248.5, "{region:?}");
+    }
+
+    #[test]
+    fn formula_regions_ignores_plain_prose_equality_with_punctuation() {
+        // `тяги (РП=Рр).` in ordinary upright body font: punctuation around an
+        // equals sign on two adjacent lines must not form a formula image.
+        let chars = vec![
+            fchar(
+                ",",
+                [496.5, 100.0, 499.0, 112.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                "(",
+                [502.9, 113.0, 506.3, 125.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                "=",
+                [516.6, 113.0, 522.2, 125.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                ")",
+                [532.8, 113.0, 536.1, 125.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+            fchar(
+                ".",
+                [536.2, 113.0, 538.6, 125.0],
+                10.0,
+                "Times New Roman",
+                false,
+            ),
+        ];
+        assert!(formula_regions(&chars, &[], &[], 595.0, 842.0).is_empty());
     }
 
     #[test]
