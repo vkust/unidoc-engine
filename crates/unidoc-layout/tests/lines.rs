@@ -398,3 +398,168 @@ fn merges_runs_by_style_and_takes_dominant_run_style() {
     assert!(!lines[0].bold);
     assert_eq!(lines[0].color, "#FF0000");
 }
+
+fn loose_ch(text: &str, x: f64, baseline: f64, size: f64, font: &str) -> PdfChar {
+    PdfChar {
+        text: text.into(),
+        bbox: [x, baseline - size, x + size * 0.55, baseline + size * 0.27],
+        baseline,
+        font_name: font.into(),
+        font_size: size,
+        bold: false,
+        italic: false,
+        underline: false,
+        color: "#000000".into(),
+        rotated: false,
+        rotation: 0.0,
+    }
+}
+
+#[test]
+fn origin_baselines_keep_overlapping_loose_boxes_and_sidebars_separate() {
+    // Loose boxes are taller than the 13.2pt line pitch, so a bottom-based
+    // band cascades and interleaves adjacent lines; the origin baseline keeps
+    // each line (and a sidebar with a 6.7pt offset) separate.
+    let mut chars = Vec::new();
+    for (line, baseline, x, text) in [
+        (0, 191.8, 56.7, "left one"),
+        (1, 205.0, 56.7, "left two"),
+        (2, 198.5, 368.2, "side one"),
+        (3, 211.7, 368.2, "side two"),
+    ] {
+        let _ = line;
+        for (index, letter) in text.chars().enumerate() {
+            chars.push(loose_ch(
+                &letter.to_string(),
+                x + index as f64 * 6.0,
+                baseline,
+                11.0,
+                "PTSerif",
+            ));
+        }
+    }
+    let lines = lines_from_chars(&chars);
+    let mut texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, vec!["left one", "left two", "side one", "side two"]);
+}
+
+#[test]
+fn large_display_row_does_not_swallow_small_text_row_inside_its_band() {
+    // A 6pt line at baseline 31.3 fits vertically inside the 24pt "1040" row
+    // band (baseline 43.9); the floating-row merge must not glue them.
+    let mut chars = Vec::new();
+    for (index, letter) in "Treasury".chars().enumerate() {
+        chars.push(loose_ch(
+            &letter.to_string(),
+            100.0 + index as f64 * 3.2,
+            31.3,
+            6.0,
+            "Helvetica",
+        ));
+    }
+    for (index, letter) in "1040".chars().enumerate() {
+        chars.push(loose_ch(
+            &letter.to_string(),
+            43.2 + index as f64 * 10.0,
+            43.9,
+            24.0,
+            "Helvetica",
+        ));
+    }
+    let lines = lines_from_chars(&chars);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let mut texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, vec!["1040", "Treasury"]);
+}
+
+#[test]
+fn superscript_marker_joins_adjacent_base_line() {
+    // The raised footnote marker at the end of FROM WIKIBOOKS is a smaller
+    // origin-baseline row; it must merge back into its base line.
+    let mut chars = Vec::new();
+    for (index, letter) in "FROM".chars().enumerate() {
+        chars.push(loose_ch(
+            &letter.to_string(),
+            56.7 + index as f64 * 7.0,
+            156.6,
+            11.0,
+            "PTSerif",
+        ));
+    }
+    chars.push(loose_ch("1", 83.75, 150.9, 8.2, "PTSerif"));
+    let lines = lines_from_chars(&chars);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].text, "FROM1");
+    assert!(lines[0]
+        .runs
+        .iter()
+        .any(|run| (run.font_size - 8.2).abs() < 0.01));
+}
+
+#[test]
+fn sparse_two_column_gutter_uses_row_occupancy_fallback() {
+    // Seven short body rows in two columns (gutter 20pt) plus two full-width
+    // list rows crossing the gutter. Glyph-centre counts tie the gutter with
+    // the sparse columns, so the row-occupancy fallback must find it and keep
+    // L/R columns separate.
+    let mut chars = Vec::new();
+    for row in 0..7usize {
+        let baseline = 100.0 + row as f64 * 15.0;
+        for index in 0..20usize {
+            chars.push(loose_ch(
+                "L",
+                50.0 + index as f64 * 5.0,
+                baseline,
+                10.0,
+                "Helvetica",
+            ));
+            chars.push(loose_ch(
+                "R",
+                170.0 + index as f64 * 5.0,
+                baseline,
+                10.0,
+                "Helvetica",
+            ));
+        }
+    }
+    for row in 0..2usize {
+        let baseline = 300.0 + row as f64 * 15.0;
+        for index in 0..45usize {
+            chars.push(loose_ch(
+                "X",
+                50.0 + index as f64 * 5.0,
+                baseline,
+                10.0,
+                "Helvetica",
+            ));
+        }
+    }
+    let lines = lines_from_chars(&chars);
+    assert_eq!(lines.len(), 16, "{lines:?}");
+    assert!(lines
+        .iter()
+        .all(|line| !(line.text.contains('L') && line.text.contains('R'))));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.text == "L".repeat(20))
+            .count(),
+        7
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.text == "R".repeat(20))
+            .count(),
+        7
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.text == "X".repeat(45))
+            .count(),
+        2
+    );
+}

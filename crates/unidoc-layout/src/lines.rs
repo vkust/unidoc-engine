@@ -51,7 +51,7 @@ const ROW_BASELINE_TOLERANCE: f64 = 0.4;
 /// font size, so they stay attached to their line despite the baseline shift.
 /// Scaling by the smaller size keeps tiny figure labels (font size 1) from
 /// joining a large-font row.
-const ROW_SCRIPT_TOLERANCE: f64 = 0.55;
+const ROW_SCRIPT_TOLERANCE: f64 = 0.75;
 
 /// Map a raw PDF font name to a familiar Word font family.
 ///
@@ -515,7 +515,69 @@ fn detect_column_gutters(rows: &[Row]) -> Option<Vec<(f64, f64)>> {
         }
     }
     let min_width_bins = (MIN_GUTTER_WIDTH / bin_width).ceil().max(1.0) as usize;
-    let gutters = find_column_gutters(&coverage, min_width_bins);
+    let mut gutters = find_column_gutters(&coverage, min_width_bins);
+    if gutters.is_empty() {
+        // Sparse pages (for example a short newsletter with two 10-line
+        // columns) have only ~2 glyph centres per 1pt bin, so the gutter can
+        // tie with the columns and centre valleys disappear. Fall back to
+        // counting rows whose merged glyph intervals cover each bin: a gutter
+        // crossed only by a few full-width elements then stands out.
+        coverage.fill(0);
+        let mut intervals: Vec<(f64, f64)> = Vec::new();
+        let mut row_occupied = vec![false; bin_count];
+        let mut touched: Vec<usize> = Vec::new();
+        let mark = |interval: (f64, f64), row_occupied: &mut [bool], touched: &mut Vec<usize>| {
+            let (a, b) = interval;
+            let start_bin =
+                (((a - start) / bin_width).floor() as i64).clamp(0, bin_count as i64 - 1) as usize;
+            let end_bin =
+                (((b - start) / bin_width).ceil() as i64).clamp(0, bin_count as i64) as usize;
+            for (bin, occupied) in row_occupied
+                .iter_mut()
+                .enumerate()
+                .take(end_bin)
+                .skip(start_bin)
+            {
+                if !*occupied {
+                    *occupied = true;
+                    touched.push(bin);
+                }
+            }
+        };
+        for row in rows {
+            intervals.clear();
+            for glyph in &row.glyphs {
+                let (x0, x1) = (glyph.bbox[0], glyph.bbox[2]);
+                if x0.is_finite() && x1.is_finite() && x1 > x0 {
+                    intervals.push((x0, x1));
+                }
+            }
+            if intervals.is_empty() {
+                continue;
+            }
+            intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+            touched.clear();
+            let mut current: Option<(f64, f64)> = None;
+            for (x0, x1) in intervals.iter().copied() {
+                match current {
+                    Some((a, b)) if x0 <= b + 0.05 => current = Some((a, b.max(x1))),
+                    Some(interval) => {
+                        mark(interval, &mut row_occupied, &mut touched);
+                        current = Some((x0, x1));
+                    }
+                    None => current = Some((x0, x1)),
+                }
+            }
+            if let Some(interval) = current {
+                mark(interval, &mut row_occupied, &mut touched);
+            }
+            for &bin in &touched {
+                coverage[bin] += 1;
+                row_occupied[bin] = false;
+            }
+        }
+        gutters = find_column_gutters(&coverage, min_width_bins);
+    }
     // A page dense enough to evaluate columns but with no valleys is a normal
     // single-column page: return an empty gutter list (not `None`), so rows
     // are not split by the wide-gap fallback (justified text can stretch word
@@ -672,16 +734,22 @@ fn build_rows(chars: &[PdfChar]) -> Vec<Row> {
             .then_with(|| a.bbox[0].total_cmp(&b.bbox[0]))
     });
 
-    // Tight PDFium boxes give punctuation and descenders quite different tops
-    // and bottoms, so glyphs are clustered by baseline (glyph bottom) instead
-    // of by raw overlap: a single overlapping glyph (for example a descender
-    // that touches the next line's ascender) must not grow a row into the
-    // next line and cascade across tightly spaced columns. Descenders sit up
-    // to ~0.3 em below the baseline, while consecutive lines are ~1.2 em
-    // apart; super/subscripts use a wider tolerance so they stay attached.
+    // PDFium gives each glyph its text origin baseline (accurate for every
+    // glyph, including quotes and punctuation). PDFium loose boxes, on the
+    // other hand, use the full font ascent..descent for every glyph, so lines
+    // with tight leading overlap and a row's bottom-based band cascades across
+    // adjacent lines and columns (for example a 14pt box on 13.2pt leading).
+    // Group by the origin baseline when available, falling back to the box
+    // bottom for synthetic chars/tests without an origin. The band fallback
+    // stays only for origin-less glyphs (e.g. tight quote boxes).
     let mut rows: Vec<Row> = Vec::new();
     for glyph in glyphs {
         let bottom = glyph.bbox[3];
+        let reference = if glyph.baseline > 0.0 {
+            glyph.baseline
+        } else {
+            bottom
+        };
         let glyph_center = (glyph.bbox[1] + glyph.bbox[3]) / 2.0;
         let mut best: Option<(usize, f64)> = None;
         for (index, row) in rows.iter().enumerate() {
@@ -694,10 +762,12 @@ fn build_rows(chars: &[PdfChar]) -> Vec<Row> {
             } else {
                 ROW_BASELINE_TOLERANCE * smaller
             };
-            let distance = (bottom - row.baseline).abs();
-            // Floating glyphs such as quotation marks sit above the baseline
-            // but inside the row's vertical band; keep them on that line.
-            let inside_band = glyph_center >= row.top - 0.5 && glyph_center <= row.bottom + 0.5;
+            let distance = (reference - row.baseline).abs();
+            // Origin-less floating glyphs (tight bounds) may sit above the
+            // baseline but inside the row's vertical band; keep them there.
+            let inside_band = glyph.baseline <= 0.0
+                && glyph_center >= row.top - 0.5
+                && glyph_center <= row.bottom + 0.5;
             if (distance <= tolerance || inside_band)
                 && best.is_none_or(|(_, best_distance)| distance < best_distance)
             {
@@ -709,7 +779,7 @@ fn build_rows(chars: &[PdfChar]) -> Vec<Row> {
                 let row = &mut rows[index];
                 row.top = row.top.min(glyph.bbox[1]);
                 row.bottom = row.bottom.max(glyph.bbox[3]);
-                row.baseline_sum += bottom;
+                row.baseline_sum += reference;
                 row.font_size = row.font_size.max(glyph.font_size);
                 row.glyphs.push(glyph);
                 row.baseline = row.baseline_sum / row.glyphs.len() as f64;
@@ -717,16 +787,83 @@ fn build_rows(chars: &[PdfChar]) -> Vec<Row> {
             None => rows.push(Row {
                 top: glyph.bbox[1],
                 bottom: glyph.bbox[3],
-                baseline: bottom,
-                baseline_sum: bottom,
+                baseline: reference,
+                baseline_sum: reference,
                 font_size: glyph.font_size,
                 glyphs: vec![glyph],
             }),
         }
     }
     merge_floating_rows(&mut rows);
+    merge_script_rows(&mut rows);
     rows.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
     rows
+}
+
+fn row_x_bounds(row: &Row) -> (f64, f64) {
+    let mut x0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    for glyph in &row.glyphs {
+        x0 = x0.min(glyph.bbox[0]);
+        x1 = x1.max(glyph.bbox[2]);
+    }
+    (x0, x1)
+}
+
+/// Attach superscript/subscript rows (e.g. the footnote marker `1` after a
+/// word, math exponents) to the surrounding base line. Main-line glyphs are
+/// sorted first by their lower box bottom, so a raised script glyph often
+/// creates a small separate row before its base line exists; this pass merges
+/// such rows when the candidate is script-sized, sits within script baseline
+/// tolerance and lies horizontally inside/next to the base row.
+fn merge_script_rows(rows: &mut Vec<Row>) {
+    'outer: loop {
+        for index in 0..rows.len() {
+            let candidate = &rows[index];
+            if candidate.glyphs.is_empty() {
+                continue;
+            }
+            let (cand_x0, cand_x1) = row_x_bounds(candidate);
+            let mut target = None;
+            for (other_index, other) in rows.iter().enumerate() {
+                if other_index == index || other.glyphs.is_empty() {
+                    continue;
+                }
+                if candidate.font_size >= other.font_size * 0.85
+                    || candidate.font_size < other.font_size * 0.5
+                {
+                    continue;
+                }
+                let distance = (candidate.baseline - other.baseline).abs();
+                if distance > ROW_SCRIPT_TOLERANCE * candidate.font_size {
+                    continue;
+                }
+                let (other_x0, other_x1) = row_x_bounds(other);
+                let tolerance = 1.5 * other.font_size;
+                if cand_x0 >= other_x0 - tolerance && cand_x1 <= other_x1 + tolerance {
+                    target = Some(other_index);
+                    break;
+                }
+            }
+            if let Some(other_index) = target {
+                let moved = rows.remove(index);
+                let other_index = if other_index > index {
+                    other_index - 1
+                } else {
+                    other_index
+                };
+                let row = &mut rows[other_index];
+                row.top = row.top.min(moved.top);
+                row.bottom = row.bottom.max(moved.bottom);
+                row.baseline_sum += moved.baseline_sum;
+                row.font_size = row.font_size.max(moved.font_size);
+                row.glyphs.extend(moved.glyphs);
+                row.baseline = row.baseline_sum / row.glyphs.len() as f64;
+                continue 'outer;
+            }
+        }
+        break;
+    }
 }
 
 /// Attach punctuation rows that have no ascenders (quotation marks, apostrophes)
@@ -747,7 +884,11 @@ fn merge_floating_rows(rows: &mut Vec<Row>) {
                     && candidate.bottom <= other.bottom + 0.5
                     && (other.bottom - other.top) > (candidate.bottom - candidate.top) + 0.5;
                 let distance = (candidate.baseline - other.baseline).abs();
-                let limit = 0.6 * candidate.font_size.max(other.font_size);
+                // Use the smaller font size: a row set in a large display font
+                // must not swallow a small-font text row that fits inside its
+                // tall vertical band (e.g. the 6pt Treasury line inside the
+                // 24pt "1040" band).
+                let limit = 0.6 * candidate.font_size.min(other.font_size);
                 if contained && distance <= limit {
                     target = Some(other_index);
                     break;
